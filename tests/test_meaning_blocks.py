@@ -3,10 +3,13 @@ import unittest
 
 from aligned_song_video_runner import (
     block_has_lyric_text,
+    build_subranges_for_block,
     clean_lyrics_for_alignment_text,
+    coalesce_short_nonlyrical_blocks,
     format_range_meaning,
     is_alignment_meta_token,
     parse_lyrics_txt,
+    validate_meaning_block_subranges,
 )
 
 
@@ -155,6 +158,103 @@ Line three
         self.assertEqual(blocks[0]["subrange_meanings"], [])
         self.assertEqual(blocks[0]["meaning"], "")
         self.assertEqual(blocks[0]["subrange_divider_after_lines"], [1])
+
+
+def _make_timed_meaning_block(start, end, lines, subrange_dividers, subrange_meanings, block_index=0):
+    has_meaning = bool(subrange_meanings)
+    verse = {
+        "index": block_index + 1,
+        "start": start,
+        "end": end,
+        "duration": end - start,
+        "text": "\n".join(ln["text"] for ln in lines),
+        "lines": lines,
+        "bracket_directives": ["Verse"],
+        "subrange_divider_after_lines": [d["after_line"] for d in subrange_dividers if d.get("kind") == "after_line"],
+        "timed_subrange_boundaries": [d for d in subrange_dividers if d.get("kind") == "timed"],
+        "subrange_dividers": subrange_dividers,
+        "has_meaning": has_meaning,
+        "subrange_meanings": subrange_meanings,
+        "meaning": format_range_meaning(subrange_meanings) if has_meaning else "",
+    }
+    return {
+        "block_index": block_index,
+        "kind": "verse" if lines else "instrumental",
+        "start": start,
+        "end": end,
+        "duration": end - start,
+        "text": verse["text"],
+        "verse": verse,
+        "bracket_directives": ["Verse"],
+        "subrange_divider_after_lines": list(verse["subrange_divider_after_lines"]),
+        "timed_subrange_boundaries": list(verse["timed_subrange_boundaries"]),
+        "subrange_dividers": list(subrange_dividers),
+        "has_meaning": has_meaning,
+        "subrange_meanings": list(subrange_meanings),
+        "meaning": verse["meaning"],
+    }
+
+
+class ManualSubrangeValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.config = {
+            "min_workflow_seconds": 2.0,
+            "recommended_workflow_seconds": 6.0,
+            "max_workflow_seconds": 10.0,
+            "manual_boundary_snap_max_seconds": 2.0,
+        }
+
+    def test_single_subrange_meaning_block(self):
+        lines = [
+            {"index": 1, "text": "a", "start": 0.0, "end": 4.0, "words": [{"text": "a", "start": 0.0, "end": 4.0}]},
+            {"index": 2, "text": "b", "start": 4.0, "end": 8.0, "words": [{"text": "b", "start": 4.0, "end": 8.0}]},
+        ]
+        block = _make_timed_meaning_block(0.0, 8.0, lines, [], ["Whole beat"])
+        subranges = build_subranges_for_block(block, self.config)
+        self.assertEqual(len(subranges), 1)
+        self.assertTrue(subranges[0]["has_meaning"])
+        self.assertEqual(subranges[0]["meaning"], "Whole beat")
+        self.assertEqual(subranges[0]["text_mode"], "whole_range")
+
+    def test_multiple_subranges_with_manual_line_dividers(self):
+        lines = [
+            {"index": 1, "text": "one", "start": 0.0, "end": 4.0, "words": [{"text": "one", "start": 0.0, "end": 4.0}]},
+            {"index": 2, "text": "two", "start": 4.0, "end": 8.0, "words": [{"text": "two", "start": 4.0, "end": 8.0}]},
+            {"index": 3, "text": "three", "start": 8.0, "end": 12.0, "words": [{"text": "three", "start": 8.0, "end": 12.0}]},
+            {"index": 4, "text": "four", "start": 12.0, "end": 17.0, "words": [{"text": "four", "start": 12.0, "end": 17.0}]},
+        ]
+        dividers = [
+            {"kind": "after_line", "after_line": 1},
+            {"kind": "after_line", "after_line": 2},
+        ]
+        block = _make_timed_meaning_block(0.0, 17.0, lines, dividers, ["Beat 1", "Beat 2", "Beat 3"])
+        subranges = build_subranges_for_block(block, self.config)
+        self.assertEqual(len(subranges), 3)
+        self.assertEqual([s["meaning"] for s in subranges], ["Beat 1", "Beat 2", "Beat 3"])
+        self.assertEqual([round(s["duration"], 2) for s in subranges], [4.0, 4.0, 9.0])
+
+    def test_meaning_block_rejects_oversized_and_undersized_subranges(self):
+        lines = [
+            {"index": 1, "text": "a", "start": 0.0, "end": 12.0, "words": [{"text": "a", "start": 0.0, "end": 12.0}]},
+        ]
+        too_long = _make_timed_meaning_block(0.0, 12.0, lines, [], ["Too long"])
+        with self.assertRaisesRegex(RuntimeError, "above max_workflow_seconds"):
+            validate_meaning_block_subranges([too_long], self.config)
+
+        lines_short = [
+            {"index": 1, "text": "a", "start": 0.0, "end": 1.0, "words": [{"text": "a", "start": 0.0, "end": 1.0}]},
+            {"index": 2, "text": "b", "start": 1.0, "end": 6.0, "words": [{"text": "b", "start": 1.0, "end": 6.0}]},
+        ]
+        too_short = _make_timed_meaning_block(
+            0.0, 6.0, lines_short, [{"kind": "after_line", "after_line": 1}], ["Short", "Long"]
+        )
+        with self.assertRaisesRegex(RuntimeError, "below min_workflow_seconds"):
+            validate_meaning_block_subranges([too_short], self.config)
+
+    def test_short_nonlyrical_meaning_block_refuses_coalesce(self):
+        block = _make_timed_meaning_block(0.0, 1.0, [], [], ["Too short instrumental"], block_index=0)
+        with self.assertRaisesRegex(RuntimeError, "Automatic folding into an adjacent range is disabled"):
+            coalesce_short_nonlyrical_blocks([block], self.config)
 
 
 if __name__ == "__main__":

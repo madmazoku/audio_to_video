@@ -4846,7 +4846,118 @@ def resolve_manual_boundary(
     return result
 
 
+def manual_boundaries_for_meaning_block(block: Dict[str, Any], config: Dict[str, Any]) -> List[float]:
+    """Compute strictly manual subrange boundaries for a block with meaning {...} blocks.
+
+    Automatic splitting and short-subrange merging are disabled: only the range
+    edges and explicit --- / --- @|#|#<|#> dividers define subranges.
+    """
+    start = float(block["start"])
+    end = float(block["end"])
+    block_i = int(block.get("block_index", 0))
+    range_label = format_range_id(block_i)
+    max_seconds = float(config["max_workflow_seconds"])
+    min_seconds = float(config["min_workflow_seconds"])
+    safe_max_seconds = max(0.5, max_seconds - 0.05)
+    min_seconds = max(0.01, min(min_seconds, safe_max_seconds))
+
+    verse = block.get("verse") if isinstance(block.get("verse"), dict) else {}
+    raw_dividers = block.get("subrange_dividers")
+    if raw_dividers is None:
+        raw_dividers = verse.get("subrange_dividers")
+    dividers = list(raw_dividers or [])
+
+    timed_lines = timed_line_segments_for_block(block)
+    line_by_index: Dict[int, Dict[str, Any]] = {}
+    lyric_end_candidates: List[float] = []
+    if block_has_lyric_text(block):
+        for seg in timed_lines:
+            line_index = int(seg.get("line_index", len(line_by_index) + 1))
+            line_by_index[line_index] = seg
+            lyric_end_candidates.append(float(seg.get("end", start)))
+            lyric_end_candidates.extend(float(w.get("end", start)) for w in seg.get("words") or [])
+
+    resolved_locked: List[Dict[str, Any]] = []
+    internal_boundaries: List[float] = []
+    for div_i, divider in enumerate(dividers):
+        kind = str(divider.get("kind", ""))
+        if kind == "after_line":
+            pos = int(divider.get("after_line", 0))
+            seg = line_by_index.get(pos)
+            if not seg:
+                raise RuntimeError(
+                    f"Meaning block {range_label} divider #{div_i} references missing timed line {pos}. "
+                    "Check '---' placement or run --refresh-alignment."
+                )
+            boundary = float(seg.get("end", start))
+        elif kind == "timed":
+            resolved = resolve_manual_boundary(
+                divider,
+                lyric_end_candidates,
+                start,
+                end,
+                config,
+                f"subrange divider #{div_i} in {range_label}",
+            )
+            resolved_locked.append(resolved)
+            boundary = float(resolved["resolved_time"])
+        else:
+            raise RuntimeError(f"Unknown subrange divider kind {kind!r} in meaning block {range_label}.")
+
+        prev_edge = internal_boundaries[-1] if internal_boundaries else start
+        if boundary <= prev_edge + 0.001 or boundary >= end - 0.001:
+            raise RuntimeError(
+                f"Manual subrange divider #{div_i} in meaning block {range_label} resolves to "
+                f"{boundary:.3f}s, which is not strictly inside ({prev_edge:.3f}s, {end:.3f}s)."
+            )
+        internal_boundaries.append(boundary)
+
+    if resolved_locked:
+        block["resolved_timed_subrange_boundaries"] = resolved_locked
+
+    boundaries = [start] + internal_boundaries + [end]
+    subrange_meanings = list(block.get("subrange_meanings") or verse.get("subrange_meanings") or [])
+    if subrange_meanings and len(boundaries) - 1 != len(subrange_meanings):
+        raise RuntimeError(
+            f"Meaning block {range_label} has {len(subrange_meanings)} meaning slot(s) but "
+            f"{len(boundaries) - 1} subrange(s) after boundary resolution."
+        )
+
+    sub_count = len(boundaries) - 1
+    for i in range(sub_count):
+        sub_start = boundaries[i]
+        sub_end = boundaries[i + 1]
+        sub_dur = sub_end - sub_start
+        if sub_dur < min_seconds - 1e-6:
+            raise RuntimeError(
+                f"Meaning block {range_label} subrange {i}/{sub_count} ({sub_start:.3f}s..{sub_end:.3f}s) "
+                f"is {sub_dur:.3f}s, below min_workflow_seconds={min_seconds:.3f}s. "
+                "Automatic merging is disabled for blocks with meaning '{...}'; adjust or remove '---'."
+            )
+        if sub_dur > safe_max_seconds + 1e-6:
+            raise RuntimeError(
+                f"Meaning block {range_label} subrange {i}/{sub_count} ({sub_start:.3f}s..{sub_end:.3f}s) "
+                f"is {sub_dur:.3f}s, above max_workflow_seconds={max_seconds:.3f}s "
+                f"(safe limit {safe_max_seconds:.3f}s). "
+                "Automatic splitting is disabled for blocks with meaning '{...}'; add '---' "
+                "(or timed '--- @/# TIME') and a '{...}' meaning block for each new subrange."
+            )
+
+    return boundaries
+
+
+def validate_meaning_block_subranges(blocks: List[Dict[str, Any]], config: Dict[str, Any]) -> None:
+    """Validate manual subrange splits and durations for every block that defines meaning '{...}'."""
+    for block in blocks:
+        verse = block.get("verse") if isinstance(block.get("verse"), dict) else {}
+        if block.get("has_meaning") or verse.get("has_meaning"):
+            manual_boundaries_for_meaning_block(block, config)
+
+
 def split_boundaries_for_block(block: Dict[str, Any], config: Dict[str, Any]) -> List[float]:
+    verse = block.get("verse") if isinstance(block.get("verse"), dict) else {}
+    if block.get("has_meaning") or verse.get("has_meaning"):
+        return manual_boundaries_for_meaning_block(block, config)
     start = float(block["start"])
     end = float(block["end"])
     max_seconds = float(config["max_workflow_seconds"])
@@ -5171,12 +5282,21 @@ def split_boundaries_for_block(block: Dict[str, Any], config: Dict[str, Any]) ->
 def build_subranges_for_block(block: Dict[str, Any], config: Dict[str, Any]) -> List[Dict[str, Any]]:
     boundaries = split_boundaries_for_block(block, config)
     count = max(1, len(boundaries) - 1)
+    verse = block.get("verse") if isinstance(block.get("verse"), dict) else {}
+    has_meaning = bool(block.get("has_meaning") or verse.get("has_meaning"))
+    subrange_meanings = list(block.get("subrange_meanings") or verse.get("subrange_meanings") or []) if has_meaning else []
+    if has_meaning and len(subrange_meanings) != count:
+        raise RuntimeError(
+            f"Meaning block {format_range_id(int(block.get('block_index', 0)))} has "
+            f"{len(subrange_meanings)} meaning slot(s) for {count} subrange(s)."
+        )
     out: List[Dict[str, Any]] = []
 
     for i in range(count):
         sub_start = float(boundaries[i])
         sub_end = float(boundaries[i + 1])
         text = "" if count == 1 else subrange_text_for_block(block, sub_start, sub_end)
+        meaning_text = str(subrange_meanings[i]).strip() if has_meaning else ""
 
         out.append({
             "block_index": int(block["block_index"]),
@@ -5186,6 +5306,8 @@ def build_subranges_for_block(block: Dict[str, Any], config: Dict[str, Any]) -> 
             "duration": max(0.01, sub_end - sub_start),
             "text": text,
             "text_mode": "whole_range" if count == 1 else "slice",
+            "has_meaning": has_meaning,
+            "meaning": meaning_text,
         })
 
     return out
@@ -5373,6 +5495,14 @@ def coalesce_short_nonlyrical_blocks(
         duration = max(0.0, end - start)
 
         if (not block_has_lyric_text(block)) and duration < min_visual - 1e-6:
+            verse = block.get("verse") if isinstance(block.get("verse"), dict) else {}
+            if block.get("has_meaning") or verse.get("has_meaning"):
+                raise RuntimeError(
+                    f"Non-lyrical range {format_range_id(int(block.get('block_index', 0)))} contains meaning '{{...}}' "
+                    f"but its duration is {duration:.3f}s (< min_workflow_seconds={min_visual:.3f}s). "
+                    "Automatic folding into an adjacent range is disabled for blocks with meaning '{...}'; "
+                    "adjust the surrounding '***' boundary or move/remove the meaning block."
+                )
             marker = marker_from(block, duration)
             if normalized:
                 # Internal/trailing short musical markers belong to the previous
@@ -6332,6 +6462,7 @@ def run_pipeline(args: argparse.Namespace, run_id: str) -> None:
     preview_blocks, _preview_audio_end = make_timeline_blocks(verses, verses, audio_duration, False, config)
     if not preview_blocks:
         raise RuntimeError("No full-song timeline blocks created.")
+    validate_meaning_block_subranges(preview_blocks, config)
     blocks = select_ranges_for_final(preview_blocks, args.limit)
     if not blocks:
         raise RuntimeError("No selected ranges.")
