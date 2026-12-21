@@ -179,7 +179,7 @@ output/work/audio/alignment_lyrics_clean.txt
 output/work/debug/alignment_lyrics_clean.txt
 ```
 
-and passes that file to stable-ts. Bracket directive lines such as `[Verse]` and semantic separators `***` are not sent to stable-ts.
+and passes that file to stable-ts. Bracket directive lines (`[...]`, `meta`), meaning blocks (`{...}`, `meaning`), and semantic/subrange separators (`***`, `---`) are not sent to stable-ts.
 
 Language is controlled by `--lyrics-language`, default `en`.
 
@@ -220,7 +220,7 @@ input/lyrics.txt
 input/video_style.txt
 ```
 
-`output/work/alignment/alignment.json`, `output/work/alignment/alignment.lrc`, `output/work/alignment/matched_verses.json`, release subtitles, preview subtitles, debug preview subtitles, and `output/subtitle_preview.mp4` are lazy artifacts. If raw alignment is missing, the runner creates it from `input/vocals.*`; if there are no vocals, provide `input/alignment.lrc` for line-level timing without stable-ts. `alignment.lrc` is a standard line-level LRC file: for stable-ts word timing it is generated from the matched lyric lines, and for no-vocals line timing it is copied/normalized from the input LRC source. If `matched_verses.json` exists, the runner reads it and does not rematch lyrics. If subtitle artifacts already exist, the runner reuses them. Use `--refresh-alignment` to invalidate alignment/matching/timeline/subtitle/preview caches after editing lyrics. To refresh subtitle styling only, delete the relevant files under `output/work/subs/` and/or `output/subtitle_preview.mp4`; they will be recreated lazily.
+`output/work/alignment/alignment.json`, `output/work/alignment/alignment.lrc`, `output/work/alignment/matched_verses.json`, release subtitles, preview subtitles, debug preview subtitles, and `output/subtitle_preview.mp4` are lazy artifacts. If raw alignment is missing, the runner creates it from `input/vocals.*`; if there are no vocals, provide `input/alignment.lrc` for line-level timing without stable-ts. `alignment.lrc` is a standard line-level LRC file: for stable-ts word timing it is generated from the matched lyric lines, and for no-vocals line timing it is copied/normalized from the input LRC source. If `matched_verses.json` exists, the runner reuses its timings and syncs intra-range edits (`{...}` meaning blocks, `[...]` directives, and `---` subrange dividers) back onto the matching ranges without shifting range durations; structural edits (range count, external `***` boundaries, or sung lines) fail loudly and ask for `--refresh-alignment`. If subtitle artifacts already exist, the runner reuses them (`preview_debug.ass` is refreshed automatically when range/subrange boundaries change). Use `--refresh-alignment` to invalidate alignment/matching/timeline/subtitle/preview caches after editing sung lyrics or external `***` boundaries. To refresh subtitle styling only, delete the relevant files under `output/work/subs/` and/or `output/subtitle_preview.mp4`; they will be recreated lazily.
 
 Start ComfyUI in another terminal.
 
@@ -337,7 +337,7 @@ the subtitle tail; no such frame transport is implemented yet.
 --refresh-alignment
 ```
 
-Invalidate `output/work/alignment/` and matching-derived subtitle/preview artifacts, then rebuild them lazily when needed from the current `input/lyrics.txt` and the current alignment source. Use this after editing lyrics to match the actual vocals. With `--preview-subtitles-only`, this lets you validate new karaoke timing and range/subrange boundaries before any visual generation. Existing `clips_unscaled/` files are matched by the same zero-based range id and validated by their actual MP4 duration against the current selected range duration.
+Invalidate `output/work/alignment/` and matching-derived subtitle/preview artifacts, then rebuild them lazily when needed from the current `input/lyrics.txt` and the current alignment source. Use this after editing sung lyrics, range count, or external `***` boundaries. Edits confined to intra-range metadata (`[...]`), meaning blocks (`{...}`), or `---` subrange dividers are synced incrementally into cached `matched_verses.json` without requiring `--refresh-alignment`. With `--preview-subtitles-only`, this lets you validate new karaoke timing and range/subrange boundaries before any visual generation. Existing `clips_unscaled/` files are matched by the same zero-based range id and validated by their actual MP4 duration against the current selected range duration.
 
 ```text
 --lyrics-language LANG
@@ -395,15 +395,15 @@ Behavior:
 
 ```text
 keep --output-dir
-reuse existing alignment.json
-load song_context.json if present, otherwise build it lazily
-reuse unscaled semantic clips not listed in --rework
-regenerate selected semantic blocks
-reuse or lazily create subtitles, then regenerate final video
+reuse existing matched_verses.json timings; sync intra-range meta/meaning/divider edits
+load song_context.json if present (warn if input changed, keep for consistency during --rework), otherwise build it lazily
+reuse unscaled semantic clips not listed in --rework (warn if range_fingerprint meaning/subranges/style changed)
+remove stale plan_NNN_part_* files and regenerate selected semantic blocks
+reuse or lazily create subtitles (refresh preview_debug.ass if subranges changed), then regenerate final video
 write manifest
 ```
 
-If `song_context.json` does not exist and `--rework` needs visual generation, it is built lazily.
+On a full generation run (without `--rework`), `song_context.json` is rebuilt automatically if its rendered prompt (lyrics, meaning blocks, or `video_style.txt`) changed. During `--rework`, the existing `song_context.json` is preserved so reworked ranges remain consistent with already-rendered clips.
 
 ### Rebuild-final run
 
@@ -516,12 +516,42 @@ To pin a specific sung word that suffers from timing drift or premature onset, p
 - Anchored words are locked to the forced timestamp (`timing_source: "manual_word_anchor"`), with prior and subsequent unanchored words automatically redistributed monotonically via backward projection and interval redistribution to preserve natural cadence and prevent boundary collisions.
 - Authoritative range boundaries (`*** @ timestamp`) cleanly sanitize trailing or leading low-confidence drift words.
 
-Lines in square brackets are metadata/directives, not sung lyrics. They:
+Lines in square brackets (`meta`) are metadata/directives, not sung lyrics. They:
 
 - do not participate in matching,
 - do not appear in subtitles,
+- accumulate across the entire semantic range (`***` to `***`), even across `---` dividers,
 - are attached to the semantic range as `bracket_directives`,
-- are passed to the planner below actual lyric facts in priority.
+- are passed to the planner below actual lyric/meaning facts in priority.
+
+#### Meaning blocks (`{...}`)
+
+Curly-brace blocks (`meaning`) attach LLM-facing English descriptions (translations, visual intent, or scene beats) to individual subranges while keeping the original sung lyrics for `stable-ts` alignment and karaoke subtitles:
+
+```text
+[Verse 1]
+{Night highway, the hero drives alone through falling snow.}
+Original lyric line 1
+Original lyric line 2
+---
+{He stops the car at the bridge and steps out into the frost.}
+Original lyric line 3
+Original lyric line 4
+***
+[Instrumental]
+{Camera rises above the empty bridge as snow covers his footprints.}
+--- @ 01:42.500
+{Headlights fade into thick fog at the far end of the valley.}
+```
+
+Rules for `meaning` blocks:
+
+- Both single-line (`{...}`) and multi-line (`{\n...\n}`) blocks are supported. Empty `{}`, unclosed `{`, and stray `}` raise a syntax error.
+- Like `[...]`, `{...}` lines never enter `alignment_lyrics_clean.txt`, matching, or subtitles. Non-lyrical ranges with `{...}` remain non-lyrical on the audio timeline.
+- Accumulation scope differs from `meta`: `[...]` accumulates across the whole range (`***` to `***`), whereas `{...}` accumulates per subrange (between `***`, `---`, or `--- @/# TIME`). Multiple `{...}` blocks in the same subrange are joined in order.
+- The range-level `meaning` is assembled automatically from its ordered subrange meanings (`Part 1/N: ...`).
+- All-or-nothing per range: if any subrange in a range contains `{...}`, every subrange in that range must contain at least one non-empty `{...}`.
+- Ranges with `{...}` switch to manual subrange mode (see Section 9). Ranges without `{...}` keep the existing automatic splitting behavior.
 
 If `lyrics.txt` is missing, the runner tries to use text embedded in `alignment.json`, when available.
 
@@ -935,10 +965,12 @@ output/work/
     ranges/
       range_NNN/
         range_text.txt
+        range_meaning.txt   # present when the range uses {...}
         range_directives.txt
         range_context.json
         part_MMM/
           subrange_text.txt
+          subrange_meaning.txt   # present when the range uses {...}
           subrange_context.json
           planner_context.json
           planner_request.txt
@@ -955,7 +987,7 @@ output/work/
           video_generation.json
 ```
 
-`output/work/clips_unscaled/` contains semantic range visual material as generated/assembled, without duration fitting. `output/work/clips/` contains timestamp-retimed copies fitted to the current timeline and used by final assembly. Final assembly validates each unscaled clip by actual MP4 duration against the selected range duration using `clip_duration_tolerance_ratio`. `output/work/subclips_raw/`, `output/work/subclips_video/`, and `output/work/frames/` are internal artifacts for long-range rendering.
+`output/work/clips_unscaled/` contains semantic range visual material as generated/assembled, without duration fitting. Each clip's companion `.generation.json` stores generator signatures plus a `range_fingerprint` (duration, subrange count/boundaries, and a hash of meaning/lyrics/directives/style) so reused clips warn when their `lyrics.txt` meaning or split changed. `output/work/clips/` contains timestamp-retimed copies fitted to the current timeline and used by final assembly. Final assembly validates each unscaled clip by actual MP4 duration against the selected range duration using `clip_duration_tolerance_ratio`. `output/work/subclips_raw/`, `output/work/subclips_video/`, and `output/work/frames/` are internal artifacts for long-range rendering.
 
 ## 9. Semantic blocks and internal subranges
 
@@ -1016,6 +1048,18 @@ may add boundaries inside either side, but the short-subrange merge cannot
 remove or cross them. A timed boundary that creates a part shorter than
 `min_workflow_seconds` is rejected before visual generation.
 
+#### Manual subrange mode for ranges with `meaning` (`{...}`)
+
+When a range contains at least one `{...}` meaning block, automatic subrange splitting and automatic short-subrange merging are disabled for that range:
+
+- Subrange boundaries are defined exclusively by the range edges plus explicit `---` and `--- @|#|#<|#> TIME` dividers.
+- Every subrange must contain at least one non-empty `{...}` block.
+- Untimed `---` in a meaning block must separate non-empty groups of sung lyric lines; for non-lyrical ranges or mid-line cuts, use timed `--- @/# TIME`.
+- Every resulting subrange must fit within `[min_workflow_seconds, max_workflow_seconds]` (with the same safety margin below `max_workflow_seconds` used by the optimizer).
+- Non-lyrical ranges containing `{...}` that are shorter than `min_workflow_seconds` fail loudly instead of being folded silently into an adjacent range.
+- All manual subrange checks run immediately after building the timeline, before `subtitle_preview.mp4`, LLM planning, or image/video generation.
+- Editing `{...}`, `[...]`, or `---` inside a single range updates only that range in cached `matched_verses.json`; all range outer durations `[start, end]` remain unchanged.
+
 A useful pattern for silence between lyric lines is to put the requested time
 somewhere inside the silent gap and choose its side explicitly. For example,
 `--- #< 00:22.000` attaches the boundary to the lyric edge before the gap,
@@ -1065,11 +1109,11 @@ VISUAL STYLE
 GLOBAL SONG CONTEXT
 LOCAL CONTEXT
 BRACKET DIRECTIVES
-FULL SEMANTIC RANGE LYRICS / RANGE TEXT
-CURRENT SUBRANGE TEXT, when present
+FULL SEMANTIC RANGE LYRICS / RANGE TEXT  (or FULL SEMANTIC RANGE MEANING when {...} is set)
+CURRENT SUBRANGE TEXT / CURRENT SUBRANGE MEANING, when split into multiple subranges
 ```
 
-Visual style is the mandatory style contract. Current subrange text is the highest factual priority when a semantic block is split. Bracket directives are metadata and must not be rendered as visible text.
+Visual style is the mandatory style contract. Current subrange text or meaning is the highest factual priority when a semantic block is split. For any range that defines `{...}` meaning blocks, the LLM receives only the authored `meaning` text (in `song_context`, `local_context`, and `block_planner`) and never the original sung lyrics for that range; original lyrics remain strictly for `stable-ts` alignment and karaoke subtitles. Bracket directives are metadata and must not be rendered as visible text.
 
 
 
@@ -1138,7 +1182,7 @@ System prompt for global song context generation.
 song_context_user.txt
 ```
 
-User prompt template for global song context. It receives song-level lyrics and visual style.
+User prompt template for global song context. It receives song-level lyrics (or authored `meaning` text for ranges with `{...}`) and visual style.
 
 ```text
 block_planner_system.txt
@@ -1456,7 +1500,9 @@ The runner builds `output/work/plans/song_context.json` lazily when clip generat
 Delete the output folder before running. The runner no longer treats the absence of `--rework` as permission to delete `--output-dir`; it regenerates the selected ranges and overwrites their generated artifacts.
 
 
-### alignment contains bracket directives or `***`
+### alignment contains bracket directives, meaning blocks, or `***`
+
+`alignment_lyrics_clean.txt` excludes `[...]` bracket directives, `{...}` meaning blocks (single-line and multi-line), `***` range separators, and `---` subrange dividers before invoking `stable-ts`.
 
 Regenerate alignment by running a normal fresh generation. New alignment should be generated from cleaned sung-only lyrics. The runner can ignore metadata-looking words from old alignment files, but clean alignment is more reliable.
 
