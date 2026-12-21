@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import hashlib
 import json
 import math
 import re
@@ -615,29 +616,73 @@ def is_alignment_meta_token(text: str) -> bool:
         or (len(stripped) >= 2 and stripped.startswith("[") and stripped.endswith("]"))
         or stripped.startswith("[")
         or stripped.endswith("]")
+        or (len(stripped) >= 2 and stripped.startswith("{") and stripped.endswith("}"))
+        or stripped.startswith("{")
+        or stripped.endswith("}")
     )
+
+
+def format_range_meaning(subrange_meanings: List[str]) -> str:
+    """Assemble a range-level meaning description from ordered subrange meanings."""
+    parts = [str(m).strip() for m in subrange_meanings if str(m).strip()]
+    if not parts:
+        return ""
+    if len(parts) == 1:
+        return parts[0]
+    total = len(parts)
+    return "\n".join(f"Part {i + 1}/{total}: {part}" for i, part in enumerate(parts))
+
+
+def copy_meaning_fields(src: Dict[str, Any]) -> Dict[str, Any]:
+    """Copy meaning and ordered subrange divider metadata from a parsed block."""
+    has_meaning = bool(src.get("has_meaning"))
+    subrange_meanings = [str(m) for m in (src.get("subrange_meanings") or [])] if has_meaning else []
+    meaning = str(src.get("meaning") or "") if has_meaning else ""
+    if has_meaning and not meaning and subrange_meanings:
+        meaning = format_range_meaning(subrange_meanings)
+    return {
+        "has_meaning": has_meaning,
+        "subrange_meanings": subrange_meanings,
+        "meaning": meaning,
+        "subrange_dividers": [dict(d) for d in (src.get("subrange_dividers") or [])],
+    }
 
 
 def clean_lyrics_for_alignment_text(lyrics_text: str) -> str:
     """Return lyrics containing only sung lines.
 
-    Bracket directive lines and *** range separators are excluded before
-    stable-ts alignment.
+    Bracket directive lines ([...]), meaning blocks ({...}), and *** / ---
+    separators are excluded before stable-ts alignment.
     """
     out: List[str] = []
+    in_meaning_block = False
     for raw_line in lyrics_text.splitlines():
         line = raw_line.strip()
         if not line:
             continue
         separator = parse_lyrics_separator(line)
-        if separator and separator["separator"] == "***":
-            out.append("")
+        if separator:
+            if in_meaning_block:
+                raise RuntimeError(
+                    f"Unclosed meaning block '{{...}}' before separator {line!r} in lyrics.txt"
+                )
+            if separator["separator"] == "***":
+                out.append("")
             continue
-        if separator and separator["separator"] == "---":
+        if in_meaning_block:
+            if line.endswith("}"):
+                in_meaning_block = False
+            continue
+        if line.startswith("{"):
+            if line.endswith("}") and len(line) >= 2:
+                continue
+            in_meaning_block = True
             continue
         if is_bracket_directive_line(line):
             continue
         out.append(strip_word_anchors(line))
+    if in_meaning_block:
+        raise RuntimeError("Unclosed meaning block '{...}' at end of lyrics.txt")
     text = "\n".join(out)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
     return text + "\n" if text else ""
@@ -730,6 +775,8 @@ def block_has_lyric_text(block: Dict[str, Any]) -> bool:
         if parse_lyrics_separator(text):
             return False
         if is_bracket_directive_line(text):
+            return False
+        if text.startswith("{") and text.endswith("}"):
             return False
         return bool(lyric_words(text))
 
@@ -2489,6 +2536,11 @@ def build_line_aware_verses_from_json_words(
             "lines_text": [" ".join(w["text"] for w in clean_words)],
             "bracket_directives": [],
             "subrange_divider_after_lines": [],
+            "timed_subrange_boundaries": [],
+            "has_meaning": False,
+            "subrange_meanings": [],
+            "meaning": "",
+            "subrange_dividers": [],
         }
         lyrics_verses = [ly]
 
@@ -2597,6 +2649,7 @@ def build_line_aware_verses_from_json_words(
                 "subrange_divider_after_lines": list(ly.get("subrange_divider_after_lines", [])),
                 "timed_subrange_boundaries": list(ly.get("timed_subrange_boundaries", [])),
                 "semantic_boundary_before": ly.get("semantic_boundary_before"),
+                **copy_meaning_fields(ly),
                 "alignment_match": verse_report,
             })
             continue
@@ -2764,6 +2817,7 @@ def build_line_aware_verses_from_json_words(
             "subrange_divider_after_lines": list(ly.get("subrange_divider_after_lines", [])),
             "timed_subrange_boundaries": list(ly.get("timed_subrange_boundaries", [])),
             "semantic_boundary_before": ly.get("semantic_boundary_before"),
+            **copy_meaning_fields(ly),
             "alignment_match": verse_report,
         })
 
@@ -3024,7 +3078,10 @@ def strip_bracket_directive(line: str) -> str:
 def parse_lyrics_txt(text: str) -> List[Dict[str, Any]]:
     """Parse lyrics.txt into ordered song blocks.
 
-    *** separates semantic ranges. [metadata] lines are range directives.
+    *** separates semantic ranges. [metadata] lines are range directives (meta).
+    {...} blocks are subrange meaning descriptions (meaning); they may be
+    single-line or multi-line and never become lyric text, alignment input, or
+    subtitles.
     --- marks a preferred subrange divider inside the current semantic range.
     Timed separators support @ for an exact boundary, # / #< for snapping to
     the previous lyric boundary, and #> for snapping to the next lyric boundary.
@@ -3038,23 +3095,71 @@ def parse_lyrics_txt(text: str) -> List[Dict[str, Any]]:
     directives: List[str] = []
     divider_after_lines: List[int] = []
     timed_dividers: List[Dict[str, Any]] = []
+    subrange_dividers: List[Dict[str, Any]] = []
+    slot_meanings: List[List[str]] = [[]]
+    meaning_lines: List[str] = []
+    in_meaning_block = False
     raw_parts: List[str] = []
     boundary_before: Optional[Dict[str, Any]] = None
 
+    def append_meaning_text(raw_meaning: str) -> None:
+        cleaned = raw_meaning.strip()
+        if not cleaned:
+            raise RuntimeError(
+                f"Empty meaning block '{{}}' in range {len(blocks)} "
+                f"(subrange slot {len(slot_meanings) - 1})."
+            )
+        slot_meanings[-1].append(cleaned)
+
     def finish_block() -> None:
-        nonlocal lyric_lines, directives, divider_after_lines, timed_dividers, raw_parts, boundary_before
+        nonlocal lyric_lines, directives, divider_after_lines, timed_dividers
+        nonlocal subrange_dividers, slot_meanings, meaning_lines, in_meaning_block
+        nonlocal raw_parts, boundary_before
+        block_idx = len(blocks)
+        if in_meaning_block:
+            raise RuntimeError(
+                f"Unclosed meaning block '{{...}}' in range {block_idx} "
+                f"(subrange slot {len(slot_meanings) - 1})."
+            )
         valid_dividers: List[int] = []
         for pos in divider_after_lines:
             if 0 < pos < len(lyric_lines) and pos not in valid_dividers:
                 valid_dividers.append(pos)
+        assembled_meanings = ["\n".join(slot).strip() for slot in slot_meanings]
+        has_meaning = any(bool(m) for m in assembled_meanings)
+        if has_meaning:
+            missing_slots = [i for i, m in enumerate(assembled_meanings) if not m]
+            if missing_slots:
+                missing_desc = ", ".join(str(i) for i in missing_slots)
+                raise RuntimeError(
+                    f"Range {block_idx} contains meaning blocks '{{...}}', so every subrange must have "
+                    f"at least one non-empty '{{...}}' block. Missing subrange slot(s): {missing_desc}."
+                )
+            prev_after_line = 0
+            for div_i, divider in enumerate(subrange_dividers):
+                if divider.get("kind") != "after_line":
+                    continue
+                pos = int(divider.get("after_line", 0))
+                if pos <= 0 or pos >= len(lyric_lines) or pos <= prev_after_line:
+                    raise RuntimeError(
+                        f"Range {block_idx} has an untimed '---' divider (index {div_i}) that does not "
+                        f"separate non-empty groups of sung lyric lines (after_line={pos}, "
+                        f"lyric_lines={len(lyric_lines)}). Use timed '--- @/# TIME' for non-lyrical "
+                        "or mid-line splits in meaning blocks."
+                    )
+                prev_after_line = pos
         blocks.append({
-            "index": len(blocks) + 1,
-            "block_index": len(blocks),
+            "index": block_idx + 1,
+            "block_index": block_idx,
             "text": "\n".join(lyric_lines),
             "lines_text": list(lyric_lines),
             "bracket_directives": list(directives),
             "subrange_divider_after_lines": valid_dividers,
             "timed_subrange_boundaries": list(timed_dividers),
+            "subrange_dividers": list(subrange_dividers),
+            "has_meaning": has_meaning,
+            "subrange_meanings": assembled_meanings if has_meaning else [],
+            "meaning": format_range_meaning(assembled_meanings) if has_meaning else "",
             "semantic_boundary_before": dict(boundary_before) if boundary_before else None,
             "raw_block_text": "".join(raw_parts),
         })
@@ -3062,6 +3167,10 @@ def parse_lyrics_txt(text: str) -> List[Dict[str, Any]]:
         directives = []
         divider_after_lines = []
         timed_dividers = []
+        subrange_dividers = []
+        slot_meanings = [[]]
+        meaning_lines = []
+        in_meaning_block = False
         raw_parts = []
         boundary_before = None
 
@@ -3070,13 +3179,22 @@ def parse_lyrics_txt(text: str) -> List[Dict[str, Any]]:
             continue
         separator = parse_lyrics_separator(token)
         if separator:
+            if in_meaning_block:
+                raise RuntimeError(
+                    f"Unclosed meaning block '{{...}}' before separator {separator['source']!r} "
+                    f"in range {len(blocks)} (subrange slot {len(slot_meanings) - 1})."
+                )
             if separator["separator"] == "***":
                 finish_block()
                 boundary_before = separator if separator["requested_time"] is not None else None
             elif separator["requested_time"] is None:
                 divider_after_lines.append(len(lyric_lines))
+                subrange_dividers.append({"kind": "after_line", "after_line": len(lyric_lines)})
+                slot_meanings.append([])
             else:
                 timed_dividers.append(separator)
+                subrange_dividers.append({"kind": "timed", **separator})
+                slot_meanings.append([])
             continue
 
         raw_parts.append(token)
@@ -3086,10 +3204,43 @@ def parse_lyrics_txt(text: str) -> List[Dict[str, Any]]:
             stripped = line.strip()
             if not stripped:
                 continue
+            if in_meaning_block:
+                if stripped.startswith("{"):
+                    raise RuntimeError(
+                        f"Nested '{{' inside unclosed meaning block in range {len(blocks)} "
+                        f"(subrange slot {len(slot_meanings) - 1}): {stripped!r}"
+                    )
+                if stripped.endswith("}"):
+                    tail = stripped[:-1].strip()
+                    if tail:
+                        meaning_lines.append(tail)
+                    append_meaning_text("\n".join(meaning_lines))
+                    meaning_lines = []
+                    in_meaning_block = False
+                else:
+                    meaning_lines.append(stripped)
+                continue
             if stripped.startswith("***") or stripped.startswith("---"):
                 raise RuntimeError(
                     f"Invalid lyrics separator syntax: {stripped!r}. Expected ***/--- optionally followed by "
                     "@, #, #<, or #> plus MM:SS.mmm."
+                )
+            if stripped.startswith("{"):
+                if stripped.endswith("}") and len(stripped) >= 2:
+                    append_meaning_text(stripped[1:-1])
+                    continue
+                if stripped.endswith("}") and len(stripped) == 1:
+                    raise RuntimeError(
+                        f"Unexpected '}}' in range {len(blocks)} (subrange slot {len(slot_meanings) - 1})."
+                    )
+                head = stripped[1:].strip()
+                meaning_lines = [head] if head else []
+                in_meaning_block = True
+                continue
+            if stripped.endswith("}"):
+                raise RuntimeError(
+                    f"Unexpected closing '}}' without matching '{{' in range {len(blocks)} "
+                    f"(subrange slot {len(slot_meanings) - 1}): {stripped!r}"
                 )
             if is_bracket_directive_line(stripped):
                 directive = strip_bracket_directive(stripped)
@@ -3293,6 +3444,7 @@ def build_verses_from_lrc_and_lyrics(
                 "subrange_divider_after_lines": list(ly.get("subrange_divider_after_lines", [])),
                 "timed_subrange_boundaries": list(ly.get("timed_subrange_boundaries", [])),
                 "semantic_boundary_before": ly.get("semantic_boundary_before"),
+                **copy_meaning_fields(ly),
                 "alignment_match": range_report,
             })
             continue
@@ -3372,6 +3524,7 @@ def build_verses_from_lrc_and_lyrics(
             "subrange_divider_after_lines": list(ly.get("subrange_divider_after_lines", [])),
             "timed_subrange_boundaries": list(ly.get("timed_subrange_boundaries", [])),
             "semantic_boundary_before": ly.get("semantic_boundary_before"),
+            **copy_meaning_fields(ly),
             "alignment_match": range_report,
         })
 
@@ -3403,6 +3556,102 @@ def write_lrc_match_report(report: Dict[str, Any], out_path: Path) -> None:
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _cached_verse_sung_lines(verse: Dict[str, Any]) -> List[str]:
+    lines = verse.get("lines")
+    if isinstance(lines, list) and lines:
+        return [strip_word_anchors(str(ln.get("text", ""))).strip() for ln in lines]
+    text = str(verse.get("text", "") or "")
+    return [strip_word_anchors(ln).strip() for ln in text.splitlines() if ln.strip()]
+
+
+def sync_cached_verses_with_lyrics(
+    cached_verses: List[Dict[str, Any]],
+    lyrics_verses: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[int]]:
+    """Apply intra-range metadata/meaning/divider edits from lyrics.txt onto cached alignment.
+
+    Preserves all range timings (start/end/duration) and aligned line/word timestamps.
+    Raises RuntimeError if structural inputs (range count, external *** boundaries, or
+    sung lines) changed so the user explicitly runs --refresh-alignment.
+    """
+    if len(cached_verses) != len(lyrics_verses):
+        raise RuntimeError(
+            f"lyrics.txt range count ({len(lyrics_verses)}) differs from cached matched_verses.json "
+            f"({len(cached_verses)}). Run --refresh-alignment after adding or removing '***' separators."
+        )
+
+    updated_indices: List[int] = []
+    for i, (cached_v, ly) in enumerate(zip(cached_verses, lyrics_verses)):
+        range_label = format_range_id(i)
+        cached_lines = _cached_verse_sung_lines(cached_v)
+        expected_lines = [strip_word_anchors(ln).strip() for ln in (ly.get("lines_text") or [])]
+        if cached_lines != expected_lines:
+            raise RuntimeError(
+                f"Sung lyric lines changed in {range_label} compared to cached matched_verses.json. "
+                "Run --refresh-alignment after editing sung lyrics."
+            )
+        if cached_v.get("semantic_boundary_before") != ly.get("semantic_boundary_before"):
+            raise RuntimeError(
+                f"External '***' boundary changed before {range_label} compared to cached matched_verses.json. "
+                "Run --refresh-alignment to rebuild range timing."
+            )
+
+        meaning_fields = copy_meaning_fields(ly)
+        new_fields = {
+            "bracket_directives": list(ly.get("bracket_directives", [])),
+            "subrange_divider_after_lines": list(ly.get("subrange_divider_after_lines", [])),
+            "timed_subrange_boundaries": list(ly.get("timed_subrange_boundaries", [])),
+            **meaning_fields,
+        }
+        changed = False
+        for key, value in new_fields.items():
+            if cached_v.get(key) != value:
+                cached_v[key] = value
+                changed = True
+        if changed:
+            updated_indices.append(i)
+
+    return cached_verses, updated_indices
+
+
+def cleanup_block_plan_parts(plans_dir: Path, block_index: int) -> None:
+    """Remove stale per-subrange plan artifacts before regenerating a range."""
+    if not plans_dir.exists():
+        return
+    pattern = f"plan_{block_index:03d}_part_*"
+    for path in plans_dir.glob(pattern):
+        if path.is_file():
+            path.unlink()
+
+
+def range_generation_fingerprint(
+    block: Dict[str, Any],
+    subranges: List[Dict[str, Any]],
+    block_video_style: str,
+) -> Dict[str, Any]:
+    """Compute a stable fingerprint for validating reused unscaled clips."""
+    verse = block.get("verse") if isinstance(block.get("verse"), dict) else {}
+    has_meaning = bool(block.get("has_meaning") or verse.get("has_meaning"))
+    meaning = str(block.get("meaning") or verse.get("meaning") or "") if has_meaning else ""
+    subrange_meanings = [str(s.get("meaning", "")) for s in subranges] if has_meaning else []
+    payload = {
+        "has_meaning": has_meaning,
+        "meaning": meaning,
+        "subrange_meanings": subrange_meanings,
+        "text": str(block.get("text", "")),
+        "bracket_directives": list(block.get("bracket_directives") or []),
+        "video_style": str(block_video_style),
+    }
+    digest = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+    return {
+        "duration": round(float(block.get("duration", 0.0)), 3),
+        "has_meaning": has_meaning,
+        "subrange_count": len(subranges),
+        "subrange_boundaries": [round(float(s.get("end", 0.0)), 3) for s in subranges],
+        "semantic_hash": digest,
+    }
 
 
 def parse_alignment(
@@ -3437,6 +3686,15 @@ def parse_alignment(
             and all(isinstance(v, dict) for v in verses)
         )
         if cache_ok:
+            if lyrics_verses:
+                verses, updated_indices = sync_cached_verses_with_lyrics(verses, lyrics_verses)
+                if updated_indices:
+                    payload = {"alignment_mode": mode, "verses": verses} if isinstance(cached, dict) else verses
+                    write_json(matched_cache_path, payload)
+                    log(
+                        f"[cache] updated {format_range_id_list(updated_indices)} "
+                        "subranges/meaning/meta (range timing preserved)"
+                    )
             ensure_line_level_lrc_from_matched_verses(verses, alignment_dir)
             log(f"[stage] use cached matched alignment: {matched_cache_path}")
             return verses, mode
@@ -4446,8 +4704,31 @@ def run_visual_planner(
     return parsed
 
 
+def semantic_source_for_block(block: Dict[str, Any]) -> Tuple[str, bool]:
+    """Return the LLM-facing text for a range/verse and whether it came from meaning {...}."""
+    verse = block.get("verse") if isinstance(block.get("verse"), dict) else {}
+    has_meaning = bool(block.get("has_meaning") or verse.get("has_meaning"))
+    if has_meaning:
+        meaning = str(block.get("meaning") or verse.get("meaning") or "").strip()
+        if not meaning:
+            subrange_meanings = block.get("subrange_meanings") or verse.get("subrange_meanings") or []
+            meaning = format_range_meaning(list(subrange_meanings))
+        if meaning:
+            return meaning, True
+    return str(block.get("text", "")), False
+
+
 def build_song_context_prompt(rules: Dict[str, str], video_style: str, verses: List[Dict[str, Any]]) -> str:
-    lyrics_text = "\n***\n".join(str(v.get("text", "")) for v in verses)
+    sections: List[str] = []
+    for v in verses:
+        content, is_meaning = semantic_source_for_block(v)
+        if not content.strip():
+            continue
+        if is_meaning:
+            sections.append(f"[Range meaning]\n{content}")
+        else:
+            sections.append(content)
+    lyrics_text = "\n***\n".join(sections)
     return render_template(
         rules["song_context_user.txt"],
         {
@@ -4464,6 +4745,7 @@ def get_or_create_song_context(
     video_style: str,
     verses: List[Dict[str, Any]],
     plans_dir: Path,
+    refresh_on_prompt_change: bool = False,
 ) -> Dict[str, Any]:
     """Load cached song_context.json or build it when visual generation needs it."""
     plans_dir.mkdir(parents=True, exist_ok=True)
@@ -4474,15 +4756,29 @@ def get_or_create_song_context(
 
     generator_path = plans_dir / "song_context_generator.json"
     same_generator = generator_path.exists() and load_json(generator_path).get("signature") == llm_generator.metadata()["signature"]
+    prompt: Optional[str] = None
+    if "song_context_user.txt" in rules:
+        prompt = build_song_context_prompt(rules, video_style, verses)
+
     if clean_path.exists() and same_generator:
-        log(f"[stage] use cached song context: {clean_path}")
-        return load_json(clean_path)
+        prompt_changed = False
+        if prompt is not None and request_path.exists():
+            previous_prompt = request_path.read_text(encoding="utf-8")
+            prompt_changed = previous_prompt != prompt
+        if prompt_changed and refresh_on_prompt_change:
+            log("[stage] rebuild song context (prompt/meaning/style changed)")
+        else:
+            if prompt_changed:
+                log("[warn] song_context input changed; keeping cached song_context.json during --rework for consistency")
+            log(f"[stage] use cached song context: {clean_path}")
+            return load_json(clean_path)
 
     log("[stage] build missing song context")
     if raw_path.exists():
         raw_path.unlink()
 
-    prompt = build_song_context_prompt(rules, video_style, verses)
+    if prompt is None:
+        prompt = build_song_context_prompt(rules, video_style, verses)
     save_prompt_debug(request_path, prompt)
     result = llm_generator.generate(LlmRequest(
         system_prompt=rules["song_context_system.txt"], prompt=prompt, seed=0,
@@ -4513,7 +4809,9 @@ def format_verse_context(verse: Dict[str, Any], label: str) -> str:
     directive_text = ""
     if directives:
         directive_text = "\nBracket directives:\n" + "\n".join(f"- {x}" for x in directives)
-    return f"{label} {int(verse['index']):03d}:{directive_text}\nLyrics:\n{verse.get('text', '')}"
+    content, is_meaning = semantic_source_for_block(verse)
+    heading = "Meaning" if is_meaning else "Lyrics"
+    return f"{label} {int(verse['index']):03d}:{directive_text}\n{heading}:\n{content}"
 
 
 def build_local_context(verses: List[Dict[str, Any]], verse_index: int, radius: int) -> str:
@@ -4694,7 +4992,118 @@ def resolve_manual_boundary(
     return result
 
 
+def manual_boundaries_for_meaning_block(block: Dict[str, Any], config: Dict[str, Any]) -> List[float]:
+    """Compute strictly manual subrange boundaries for a block with meaning {...} blocks.
+
+    Automatic splitting and short-subrange merging are disabled: only the range
+    edges and explicit --- / --- @|#|#<|#> dividers define subranges.
+    """
+    start = float(block["start"])
+    end = float(block["end"])
+    block_i = int(block.get("block_index", 0))
+    range_label = format_range_id(block_i)
+    max_seconds = float(config["max_workflow_seconds"])
+    min_seconds = float(config["min_workflow_seconds"])
+    safe_max_seconds = max(0.5, max_seconds - 0.05)
+    min_seconds = max(0.01, min(min_seconds, safe_max_seconds))
+
+    verse = block.get("verse") if isinstance(block.get("verse"), dict) else {}
+    raw_dividers = block.get("subrange_dividers")
+    if raw_dividers is None:
+        raw_dividers = verse.get("subrange_dividers")
+    dividers = list(raw_dividers or [])
+
+    timed_lines = timed_line_segments_for_block(block)
+    line_by_index: Dict[int, Dict[str, Any]] = {}
+    lyric_end_candidates: List[float] = []
+    if block_has_lyric_text(block):
+        for seg in timed_lines:
+            line_index = int(seg.get("line_index", len(line_by_index) + 1))
+            line_by_index[line_index] = seg
+            lyric_end_candidates.append(float(seg.get("end", start)))
+            lyric_end_candidates.extend(float(w.get("end", start)) for w in seg.get("words") or [])
+
+    resolved_locked: List[Dict[str, Any]] = []
+    internal_boundaries: List[float] = []
+    for div_i, divider in enumerate(dividers):
+        kind = str(divider.get("kind", ""))
+        if kind == "after_line":
+            pos = int(divider.get("after_line", 0))
+            seg = line_by_index.get(pos)
+            if not seg:
+                raise RuntimeError(
+                    f"Meaning block {range_label} divider #{div_i} references missing timed line {pos}. "
+                    "Check '---' placement or run --refresh-alignment."
+                )
+            boundary = float(seg.get("end", start))
+        elif kind == "timed":
+            resolved = resolve_manual_boundary(
+                divider,
+                lyric_end_candidates,
+                start,
+                end,
+                config,
+                f"subrange divider #{div_i} in {range_label}",
+            )
+            resolved_locked.append(resolved)
+            boundary = float(resolved["resolved_time"])
+        else:
+            raise RuntimeError(f"Unknown subrange divider kind {kind!r} in meaning block {range_label}.")
+
+        prev_edge = internal_boundaries[-1] if internal_boundaries else start
+        if boundary <= prev_edge + 0.001 or boundary >= end - 0.001:
+            raise RuntimeError(
+                f"Manual subrange divider #{div_i} in meaning block {range_label} resolves to "
+                f"{boundary:.3f}s, which is not strictly inside ({prev_edge:.3f}s, {end:.3f}s)."
+            )
+        internal_boundaries.append(boundary)
+
+    if resolved_locked:
+        block["resolved_timed_subrange_boundaries"] = resolved_locked
+
+    boundaries = [start] + internal_boundaries + [end]
+    subrange_meanings = list(block.get("subrange_meanings") or verse.get("subrange_meanings") or [])
+    if subrange_meanings and len(boundaries) - 1 != len(subrange_meanings):
+        raise RuntimeError(
+            f"Meaning block {range_label} has {len(subrange_meanings)} meaning slot(s) but "
+            f"{len(boundaries) - 1} subrange(s) after boundary resolution."
+        )
+
+    sub_count = len(boundaries) - 1
+    for i in range(sub_count):
+        sub_start = boundaries[i]
+        sub_end = boundaries[i + 1]
+        sub_dur = sub_end - sub_start
+        if sub_dur < min_seconds - 1e-6:
+            raise RuntimeError(
+                f"Meaning block {range_label} subrange {i}/{sub_count} ({sub_start:.3f}s..{sub_end:.3f}s) "
+                f"is {sub_dur:.3f}s, below min_workflow_seconds={min_seconds:.3f}s. "
+                "Automatic merging is disabled for blocks with meaning '{...}'; adjust or remove '---'."
+            )
+        if sub_dur > safe_max_seconds + 1e-6:
+            raise RuntimeError(
+                f"Meaning block {range_label} subrange {i}/{sub_count} ({sub_start:.3f}s..{sub_end:.3f}s) "
+                f"is {sub_dur:.3f}s, above max_workflow_seconds={max_seconds:.3f}s "
+                f"(safe limit {safe_max_seconds:.3f}s). "
+                "Automatic splitting is disabled for blocks with meaning '{...}'; add '---' "
+                "(or timed '--- @/# TIME') and a '{...}' meaning block for each new subrange."
+            )
+
+    return boundaries
+
+
+def validate_meaning_block_subranges(blocks: List[Dict[str, Any]], config: Dict[str, Any]) -> None:
+    """Validate manual subrange splits and durations for every block that defines meaning '{...}'."""
+    for block in blocks:
+        verse = block.get("verse") if isinstance(block.get("verse"), dict) else {}
+        if block.get("has_meaning") or verse.get("has_meaning"):
+            manual_boundaries_for_meaning_block(block, config)
+
+
 def split_boundaries_for_block(block: Dict[str, Any], config: Dict[str, Any]) -> List[float]:
+    verse = block.get("verse") if isinstance(block.get("verse"), dict) else {}
+    if block.get("has_meaning") or verse.get("has_meaning"):
+        return manual_boundaries_for_meaning_block(block, config)
     start = float(block["start"])
     end = float(block["end"])
     max_seconds = float(config["max_workflow_seconds"])
@@ -5019,12 +5428,21 @@ def split_boundaries_for_block(block: Dict[str, Any], config: Dict[str, Any]) ->
 def build_subranges_for_block(block: Dict[str, Any], config: Dict[str, Any]) -> List[Dict[str, Any]]:
     boundaries = split_boundaries_for_block(block, config)
     count = max(1, len(boundaries) - 1)
+    verse = block.get("verse") if isinstance(block.get("verse"), dict) else {}
+    has_meaning = bool(block.get("has_meaning") or verse.get("has_meaning"))
+    subrange_meanings = list(block.get("subrange_meanings") or verse.get("subrange_meanings") or []) if has_meaning else []
+    if has_meaning and len(subrange_meanings) != count:
+        raise RuntimeError(
+            f"Meaning block {format_range_id(int(block.get('block_index', 0)))} has "
+            f"{len(subrange_meanings)} meaning slot(s) for {count} subrange(s)."
+        )
     out: List[Dict[str, Any]] = []
 
     for i in range(count):
         sub_start = float(boundaries[i])
         sub_end = float(boundaries[i + 1])
         text = "" if count == 1 else subrange_text_for_block(block, sub_start, sub_end)
+        meaning_text = str(subrange_meanings[i]).strip() if has_meaning else ""
 
         out.append({
             "block_index": int(block["block_index"]),
@@ -5034,6 +5452,8 @@ def build_subranges_for_block(block: Dict[str, Any], config: Dict[str, Any]) -> 
             "duration": max(0.01, sub_end - sub_start),
             "text": text,
             "text_mode": "whole_range" if count == 1 else "slice",
+            "has_meaning": has_meaning,
+            "meaning": meaning_text,
         })
 
     return out
@@ -5043,26 +5463,50 @@ def build_subrange_instruction(block: Dict[str, Any], subrange: Dict[str, Any], 
     kind = str(block.get("kind", "verse"))
     directives = block.get("bracket_directives") or []
     directive_text = "\n".join(f"- {x}" for x in directives) if directives else "- none"
-    full_text = str(block.get("text", "")).strip() or "(no sung lyrics in this semantic range)"
-    sub_text = str(subrange.get("text", "")).strip()
+    range_content, range_is_meaning = semantic_source_for_block(block)
 
-    if subrange.get("text_mode") == "whole_range":
-        subrange_section = (
-            "This subrange covers the entire semantic range. "
-            "Use FULL SEMANTIC RANGE LYRICS / RANGE TEXT as the current factual source."
-        )
-    elif sub_text:
-        subrange_section = (
-            "CURRENT SUBRANGE TEXT \u2014 HIGHEST FACTUAL PRIORITY:\n"
-            + sub_text
-            + "\n\nDepict this current subrange as the main action. "
-              "Use the full semantic range only for continuity and meaning."
-        )
+    if range_is_meaning:
+        full_heading = "FULL SEMANTIC RANGE MEANING:"
+        full_text = range_content
+        sub_meaning = str(subrange.get("meaning", "")).strip()
+        if subrange.get("text_mode") == "whole_range":
+            subrange_section = (
+                "This subrange covers the entire semantic range. "
+                "Use FULL SEMANTIC RANGE MEANING as the current factual source."
+            )
+        elif sub_meaning:
+            subrange_section = (
+                "CURRENT SUBRANGE MEANING \u2014 HIGHEST FACTUAL PRIORITY:\n"
+                + sub_meaning
+                + "\n\nDepict this current subrange as the main action. "
+                  "Use FULL SEMANTIC RANGE MEANING only for continuity and context."
+            )
+        else:
+            subrange_section = (
+                "CURRENT SUBRANGE \u2014 HIGHEST FACTUAL PRIORITY:\n"
+                "Continue the visual motion of this semantic range."
+            )
     else:
-        subrange_section = (
-            "CURRENT SUBRANGE \u2014 HIGHEST FACTUAL PRIORITY:\n"
-            "No lyrics are sung in this subrange. Continue the visual motion of this semantic range."
-        )
+        full_heading = "FULL SEMANTIC RANGE LYRICS / RANGE TEXT:"
+        full_text = str(block.get("text", "")).strip() or "(no sung lyrics in this semantic range)"
+        sub_text = str(subrange.get("text", "")).strip()
+        if subrange.get("text_mode") == "whole_range":
+            subrange_section = (
+                "This subrange covers the entire semantic range. "
+                "Use FULL SEMANTIC RANGE LYRICS / RANGE TEXT as the current factual source."
+            )
+        elif sub_text:
+            subrange_section = (
+                "CURRENT SUBRANGE TEXT \u2014 HIGHEST FACTUAL PRIORITY:\n"
+                + sub_text
+                + "\n\nDepict this current subrange as the main action. "
+                  "Use the full semantic range only for continuity and meaning."
+            )
+        else:
+            subrange_section = (
+                "CURRENT SUBRANGE \u2014 HIGHEST FACTUAL PRIORITY:\n"
+                "No lyrics are sung in this subrange. Continue the visual motion of this semantic range."
+            )
 
     return (
         f"SEMANTIC RANGE:\n"
@@ -5071,11 +5515,11 @@ def build_subrange_instruction(block: Dict[str, Any], subrange: Dict[str, Any], 
         f"Subrange index: {int(sub_index)} (count {int(sub_count)})\n"
         f"Time: {float(subrange['start']):.3f}s..{float(subrange['end']):.3f}s\n\n"
         f"BRACKET DIRECTIVES, metadata for the whole semantic range:\n{directive_text}\n\n"
-        f"FULL SEMANTIC RANGE LYRICS / RANGE TEXT:\n{full_text}\n\n"
+        f"{full_heading}\n{full_text}\n\n"
         f"{subrange_section}\n\n"
         "Priority rules:\n"
         "- Always follow VISUAL STYLE for medium, look, palette, character design, camera and rendering.\n"
-        "- For factual action, follow CURRENT SUBRANGE when it provides text.\n"
+        "- For factual action, follow CURRENT SUBRANGE when it provides text or meaning.\n"
         "- If this is not the first subrange of the semantic range, treat it as a continuation shot unless the current subrange explicitly changes subject or location.\n"
         "- Bracket directives are metadata, not sung lyrics and never visible text.\n"
         "- Do not render captions, signs, section labels, lyric cards, or written words."
@@ -5221,6 +5665,14 @@ def coalesce_short_nonlyrical_blocks(
         duration = max(0.0, end - start)
 
         if (not block_has_lyric_text(block)) and duration < min_visual - 1e-6:
+            verse = block.get("verse") if isinstance(block.get("verse"), dict) else {}
+            if block.get("has_meaning") or verse.get("has_meaning"):
+                raise RuntimeError(
+                    f"Non-lyrical range {format_range_id(int(block.get('block_index', 0)))} contains meaning '{{...}}' "
+                    f"but its duration is {duration:.3f}s (< min_workflow_seconds={min_visual:.3f}s). "
+                    "Automatic folding into an adjacent range is disabled for blocks with meaning '{...}'; "
+                    "adjust the surrounding '***' boundary or move/remove the meaning block."
+                )
             marker = marker_from(block, duration)
             if normalized:
                 # Internal/trailing short musical markers belong to the previous
@@ -5565,6 +6017,7 @@ def make_timeline_blocks(
                 "subrange_divider_after_lines": list(src.get("subrange_divider_after_lines", [])),
                 "timed_subrange_boundaries": list(src.get("timed_subrange_boundaries", [])),
                 "semantic_boundary_before": src.get("semantic_boundary_before"),
+                **copy_meaning_fields(src),
             })
             i += 1
             continue
@@ -5605,6 +6058,7 @@ def make_timeline_blocks(
                 "subrange_divider_after_lines": list(src_empty.get("subrange_divider_after_lines", [])),
                 "timed_subrange_boundaries": list(src_empty.get("timed_subrange_boundaries", [])),
                 "semantic_boundary_before": src_empty.get("semantic_boundary_before"),
+                **copy_meaning_fields(src_empty),
                 "section_text": make_nonlyrical_block_text(src_empty),
             })
 
@@ -5902,6 +6356,8 @@ def write_timeline_manifest(
             "end": float(block["end"]),
             "duration": float(block["duration"]),
             "text": block.get("text", ""),
+            "has_meaning": bool(block.get("has_meaning")),
+            "meaning": str(block.get("meaning", "")),
             "bracket_directives": block.get("bracket_directives", []),
             "clip": str(clip.relative_to(output_root)) if clip.is_relative_to(output_root) else str(clip),
             "plan": str((output_root / "work" / "plans" / f"plan_{block_index:03d}.json").relative_to(output_root)),
@@ -5958,6 +6414,8 @@ def write_preview_manifest(
             "end": float(block["end"]),
             "duration": float(block["duration"]),
             "text": block.get("text", ""),
+            "has_meaning": bool(block.get("has_meaning")),
+            "meaning": str(block.get("meaning", "")),
             "bracket_directives": block.get("bracket_directives", []),
             "clip": None,
             "plan": None,
@@ -6021,7 +6479,11 @@ def write_range_debug_files(block: Dict[str, Any], subranges: List[Dict[str, Any
     rdir.mkdir(parents=True, exist_ok=True)
 
     directives = block.get("bracket_directives") or []
+    has_meaning = bool(block.get("has_meaning"))
+    range_meaning = str(block.get("meaning", "")) if has_meaning else ""
     (rdir / "range_text.txt").write_text(str(block.get("text", "")), encoding="utf-8")
+    if has_meaning:
+        (rdir / "range_meaning.txt").write_text(range_meaning, encoding="utf-8")
     (rdir / "range_directives.txt").write_text(
         "\n".join(str(x) for x in directives), encoding="utf-8"
     )
@@ -6036,6 +6498,8 @@ def write_range_debug_files(block: Dict[str, Any], subranges: List[Dict[str, Any
         "end": float(block.get("end", 0.0)),
         "duration": float(block.get("duration", 0.0)),
         "text": str(block.get("text", "")),
+        "has_meaning": has_meaning,
+        "meaning": range_meaning,
         "bracket_directives": directives,
         "subranges": subranges,
     }
@@ -6046,6 +6510,8 @@ def write_range_debug_files(block: Dict[str, Any], subranges: List[Dict[str, Any
         pdir = range_part_debug_dir(debug_dir, block_i, sub_i)
         pdir.mkdir(parents=True, exist_ok=True)
         (pdir / "subrange_text.txt").write_text(str(subrange.get("text", "")), encoding="utf-8")
+        if subrange.get("has_meaning"):
+            (pdir / "subrange_meaning.txt").write_text(str(subrange.get("meaning", "")), encoding="utf-8")
         write_json(pdir / "subrange_context.json", {
             "subrange_index": sub_i,
             "subrange_count": sub_count,
@@ -6178,6 +6644,7 @@ def run_pipeline(args: argparse.Namespace, run_id: str) -> None:
     preview_blocks, _preview_audio_end = make_timeline_blocks(verses, verses, audio_duration, False, config)
     if not preview_blocks:
         raise RuntimeError("No full-song timeline blocks created.")
+    validate_meaning_block_subranges(preview_blocks, config)
     blocks = select_ranges_for_final(preview_blocks, args.limit)
     if not blocks:
         raise RuntimeError("No selected ranges.")
@@ -6292,6 +6759,16 @@ def run_pipeline(args: argparse.Namespace, run_id: str) -> None:
         log(f"[stage] preview subtitles: {preview_ass_path} (cached)")
         log(f"[stage] preview debug subtitles: {preview_debug_ass} (cached)")
 
+    tmp_debug_ass = out_dir / "subs" / ".preview_debug.tmp.ass"
+    build_preview_debug_ass(preview_blocks, tmp_debug_ass, width, height, config, audio_duration)
+    new_debug_content = tmp_debug_ass.read_text(encoding="utf-8")
+    old_debug_content = preview_debug_ass.read_text(encoding="utf-8") if preview_debug_ass.exists() else None
+    if old_debug_content != new_debug_content:
+        tmp_debug_ass.replace(preview_debug_ass)
+        log(f"[stage] preview debug subtitles updated: {preview_debug_ass}")
+    else:
+        tmp_debug_ass.unlink(missing_ok=True)
+
     preview_render_signature = preview_signature(
         processing, width, height, int(config["video_fps"]), audio_duration,
         # full_mix is rebuilt each run; fingerprint its original sources so an
@@ -6389,6 +6866,7 @@ def run_pipeline(args: argparse.Namespace, run_id: str) -> None:
             video_style,
             verses,
             plans_dir,
+            refresh_on_prompt_change=not bool(rework_indices),
         )
         write_json(debug_dir / "song_context_used.json", {
             "context": song_context,
@@ -6412,6 +6890,8 @@ def run_pipeline(args: argparse.Namespace, run_id: str) -> None:
 
         subranges = build_subranges_for_block(block, config)
         range_dir = write_range_debug_files(block, subranges, debug_dir)
+        block_video_style = effective_video_style(block_i, video_style, block_video_styles)
+        current_fingerprint = range_generation_fingerprint(block, subranges, block_video_style)
 
         if not should_generate:
             if not unscaled_clip.exists():
@@ -6426,6 +6906,12 @@ def run_pipeline(args: argparse.Namespace, run_id: str) -> None:
             reused_settings = load_json(generation_record)
             if any(reused_settings.get(k, {}).get("signature") != generation_settings[k]["signature"] for k in ("llm", "image", "video")):
                 log("  [warn] reused clip has different generator settings; include this range in --rework to apply the new template")
+            reused_fingerprint = reused_settings.get("range_fingerprint")
+            if isinstance(reused_fingerprint, dict) and reused_fingerprint != current_fingerprint:
+                log(
+                    f"  [warn] reused clip for {format_range_id(block_i)} has outdated meaning/subranges/style; "
+                    f"include --rework {block_i} to regenerate it"
+                )
             generation_info[block_i] = {
                 "run_id": run_id,
                 "segment_subdir": None,
@@ -6445,6 +6931,12 @@ def run_pipeline(args: argparse.Namespace, run_id: str) -> None:
             if path.exists():
                 shutil.rmtree(path)
             path.mkdir(parents=True, exist_ok=True)
+        cleanup_block_plan_parts(plans_dir, block_i)
+        if range_dir.exists():
+            for existing_part in range_dir.glob("part_*"):
+                m_part = re.fullmatch(r"part_(\d+)", existing_part.name)
+                if m_part and int(m_part.group(1)) >= len(subranges):
+                    shutil.rmtree(existing_part)
 
         if not block_has_lyric_text(block):
             local_context = build_instrumental_local_context(
@@ -6459,7 +6951,6 @@ def run_pipeline(args: argparse.Namespace, run_id: str) -> None:
                 int(config["local_context_radius"]),
             )
 
-        block_video_style = effective_video_style(block_i, video_style, block_video_styles)
         base_continuity = load_continuity_from_plans(plans_dir, block_i)
         part_continuity = list(base_continuity)
         subclip_paths: List[Path] = []
@@ -6492,6 +6983,8 @@ def run_pipeline(args: argparse.Namespace, run_id: str) -> None:
                 "song_context": song_context,
                 "local_context": local_context,
                 "current_block": current_instruction,
+                "has_meaning": bool(subrange.get("has_meaning")),
+                "meaning": str(subrange.get("meaning", "")),
                 "continuity": part_continuity[-5:],
             })
 
@@ -6580,6 +7073,8 @@ def run_pipeline(args: argparse.Namespace, run_id: str) -> None:
                 "duration": sub_duration,
                 "text": str(subrange.get("text", "")),
                 "text_mode": str(subrange.get("text_mode", "")),
+                "has_meaning": bool(subrange.get("has_meaning")),
+                "meaning": str(subrange.get("meaning", "")),
                 "scene_summary": scene_summary,
                 "generation_subdir": sub_dir,
                 "start_image": str(start_image_local.relative_to(output_root)) if start_image_local.is_relative_to(output_root) else str(start_image_local),
@@ -6593,7 +7088,9 @@ def run_pipeline(args: argparse.Namespace, run_id: str) -> None:
 
         log("  [stage] assemble unscaled semantic clip from generated subclips")
         concat_or_copy_subclips(subclip_paths, unscaled_clip, ffmpeg_cmd)
-        write_json(unscaled_clip.with_suffix(".generation.json"), generation_settings)
+        block_generation_record = dict(generation_settings)
+        block_generation_record["range_fingerprint"] = current_fingerprint
+        write_json(unscaled_clip.with_suffix(".generation.json"), block_generation_record)
         scene_summary = " / ".join(x.get("scene_summary", "") for x in subrange_infos if x.get("scene_summary"))
         if not scene_summary:
             scene_summary = f"{format_range_id(block_i)}, rendered as {len(subrange_infos)} internal subrange(s)"
