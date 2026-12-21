@@ -335,10 +335,7 @@ REQUIRED_RULE_FILES = [
     "song_context_system.txt",
     "song_context_user.txt",
     "block_planner_system.txt",
-    "block_planner_intro.txt",
-    "block_planner_verse.txt",
-    "block_planner_instrumental.txt",
-    "block_planner_outro.txt",
+    "block_planner.txt",
     "literal_scene_rules.txt",
 ]
 
@@ -4620,14 +4617,7 @@ def build_planner_user_prompt(
 ) -> Tuple[str, str]:
     continuity_text = "\n".join(f"- segment {x.get('segment')}: {x.get('scene_summary')}" for x in continuity[-5:]) or "- none"
 
-    if block_kind == "intro":
-        template_name = "block_planner_intro.txt"
-    elif block_kind == "instrumental":
-        template_name = "block_planner_instrumental.txt"
-    elif block_kind == "outro":
-        template_name = "block_planner_outro.txt"
-    else:
-        template_name = "block_planner_verse.txt"
+    template_name = "block_planner.txt"
 
     prompt = render_template(
         rules[template_name],
