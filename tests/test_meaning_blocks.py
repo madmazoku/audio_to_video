@@ -7,11 +7,14 @@ from aligned_song_video_runner import (
     build_subrange_instruction,
     build_subranges_for_block,
     clean_lyrics_for_alignment_text,
+    cleanup_block_plan_parts,
     coalesce_short_nonlyrical_blocks,
     format_range_meaning,
     format_verse_context,
     is_alignment_meta_token,
     parse_lyrics_txt,
+    range_generation_fingerprint,
+    sync_cached_verses_with_lyrics,
     validate_meaning_block_subranges,
     write_range_debug_files,
 )
@@ -354,6 +357,102 @@ class LlmMeaningSubstitutionTests(unittest.TestCase):
             rc = json.loads((rdir / "range_context.json").read_text(encoding="utf-8"))
             self.assertTrue(rc["has_meaning"])
             self.assertEqual(rc["meaning"], "Debug meaning text.")
+
+
+class IncrementalRangeCacheTests(unittest.TestCase):
+    def _make_cached_verse(self, index, start, end, lines_text, directives=None, dividers=None):
+        lines = []
+        cursor = start
+        step = (end - start) / max(1, len(lines_text))
+        for li, text in enumerate(lines_text, 1):
+            lines.append({"index": li, "text": text, "start": cursor, "end": cursor + step, "words": []})
+            cursor += step
+        return {
+            "index": index,
+            "start": start,
+            "end": end,
+            "duration": end - start,
+            "text": "\n".join(lines_text),
+            "lines": lines,
+            "bracket_directives": list(directives or []),
+            "subrange_divider_after_lines": list(dividers or []),
+            "timed_subrange_boundaries": [],
+            "subrange_dividers": [{"kind": "after_line", "after_line": d} for d in (dividers or [])],
+            "has_meaning": False,
+            "subrange_meanings": [],
+            "meaning": "",
+            "semantic_boundary_before": None,
+        }
+
+    def test_sync_updates_only_changed_range_and_preserves_all_timings(self):
+        cached = [
+            self._make_cached_verse(1, 0.0, 10.0, ["First A", "First B"], ["Verse 1"]),
+            self._make_cached_verse(2, 10.0, 22.0, ["Second A", "Second B", "Second C"], ["Verse 2"], [1]),
+        ]
+        updated_lyrics = """
+[Verse 1]
+First A
+First B
+***
+[Verse 2]
+{Beat 1}
+Second A
+---
+{Beat 2}
+Second B
+---
+{Beat 3}
+Second C
+"""
+        lyrics_verses = parse_lyrics_txt(updated_lyrics)
+        synced, updated = sync_cached_verses_with_lyrics(cached, lyrics_verses)
+        self.assertEqual(updated, [1])
+        self.assertEqual((synced[0]["start"], synced[0]["end"], synced[0]["duration"]), (0.0, 10.0, 10.0))
+        self.assertEqual((synced[1]["start"], synced[1]["end"], synced[1]["duration"]), (10.0, 22.0, 12.0))
+        self.assertFalse(synced[0]["has_meaning"])
+        self.assertTrue(synced[1]["has_meaning"])
+        self.assertEqual(synced[1]["subrange_meanings"], ["Beat 1", "Beat 2", "Beat 3"])
+        self.assertEqual(synced[1]["subrange_divider_after_lines"], [1, 2])
+
+    def test_sync_rejects_sung_text_and_range_count_changes(self):
+        cached = [self._make_cached_verse(1, 0.0, 10.0, ["Original line"])]
+        with self.assertRaisesRegex(RuntimeError, "Sung lyric lines changed in R000"):
+            sync_cached_verses_with_lyrics(cached, parse_lyrics_txt("Edited line\n"))
+        with self.assertRaisesRegex(RuntimeError, "range count"):
+            sync_cached_verses_with_lyrics(cached, parse_lyrics_txt("Original line\n***\nExtra\n"))
+
+    def test_cleanup_block_plan_parts_removes_only_target_block_parts(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plans = Path(tmp)
+            keep_agg = plans / "plan_004.json"
+            keep_other = plans / "plan_005_part_000.json"
+            drop_a = plans / "plan_004_part_002.json"
+            drop_b = plans / "plan_004_part_002_request.txt"
+            for p in (keep_agg, keep_other, drop_a, drop_b):
+                p.write_text("{}", encoding="utf-8")
+            cleanup_block_plan_parts(plans, 4)
+            self.assertTrue(keep_agg.exists())
+            self.assertTrue(keep_other.exists())
+            self.assertFalse(drop_a.exists())
+            self.assertFalse(drop_b.exists())
+
+    def test_range_generation_fingerprint_changes_on_meaning_or_split_change(self):
+        block = _make_timed_meaning_block(0.0, 8.0, [], [], ["Scene A"])
+        subs_a = [{"start": 0.0, "end": 8.0, "meaning": "Scene A"}]
+        fp_a = range_generation_fingerprint(block, subs_a, "anime")
+        subs_b = [{"start": 0.0, "end": 8.0, "meaning": "Scene B"}]
+        block_b = _make_timed_meaning_block(0.0, 8.0, [], [], ["Scene B"])
+        fp_b = range_generation_fingerprint(block_b, subs_b, "anime")
+        self.assertNotEqual(fp_a["semantic_hash"], fp_b["semantic_hash"])
+        subs_split = [
+            {"start": 0.0, "end": 4.0, "meaning": "Scene A"},
+            {"start": 4.0, "end": 8.0, "meaning": "Scene A2"},
+        ]
+        fp_split = range_generation_fingerprint(block, subs_split, "anime")
+        self.assertNotEqual(fp_a["subrange_count"], fp_split["subrange_count"])
 
 
 if __name__ == "__main__":

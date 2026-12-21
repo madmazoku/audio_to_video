@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import hashlib
 import json
 import math
 import re
@@ -3557,6 +3558,102 @@ def write_lrc_match_report(report: Dict[str, Any], out_path: Path) -> None:
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _cached_verse_sung_lines(verse: Dict[str, Any]) -> List[str]:
+    lines = verse.get("lines")
+    if isinstance(lines, list) and lines:
+        return [strip_word_anchors(str(ln.get("text", ""))).strip() for ln in lines]
+    text = str(verse.get("text", "") or "")
+    return [strip_word_anchors(ln).strip() for ln in text.splitlines() if ln.strip()]
+
+
+def sync_cached_verses_with_lyrics(
+    cached_verses: List[Dict[str, Any]],
+    lyrics_verses: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[int]]:
+    """Apply intra-range metadata/meaning/divider edits from lyrics.txt onto cached alignment.
+
+    Preserves all range timings (start/end/duration) and aligned line/word timestamps.
+    Raises RuntimeError if structural inputs (range count, external *** boundaries, or
+    sung lines) changed so the user explicitly runs --refresh-alignment.
+    """
+    if len(cached_verses) != len(lyrics_verses):
+        raise RuntimeError(
+            f"lyrics.txt range count ({len(lyrics_verses)}) differs from cached matched_verses.json "
+            f"({len(cached_verses)}). Run --refresh-alignment after adding or removing '***' separators."
+        )
+
+    updated_indices: List[int] = []
+    for i, (cached_v, ly) in enumerate(zip(cached_verses, lyrics_verses)):
+        range_label = format_range_id(i)
+        cached_lines = _cached_verse_sung_lines(cached_v)
+        expected_lines = [strip_word_anchors(ln).strip() for ln in (ly.get("lines_text") or [])]
+        if cached_lines != expected_lines:
+            raise RuntimeError(
+                f"Sung lyric lines changed in {range_label} compared to cached matched_verses.json. "
+                "Run --refresh-alignment after editing sung lyrics."
+            )
+        if cached_v.get("semantic_boundary_before") != ly.get("semantic_boundary_before"):
+            raise RuntimeError(
+                f"External '***' boundary changed before {range_label} compared to cached matched_verses.json. "
+                "Run --refresh-alignment to rebuild range timing."
+            )
+
+        meaning_fields = copy_meaning_fields(ly)
+        new_fields = {
+            "bracket_directives": list(ly.get("bracket_directives", [])),
+            "subrange_divider_after_lines": list(ly.get("subrange_divider_after_lines", [])),
+            "timed_subrange_boundaries": list(ly.get("timed_subrange_boundaries", [])),
+            **meaning_fields,
+        }
+        changed = False
+        for key, value in new_fields.items():
+            if cached_v.get(key) != value:
+                cached_v[key] = value
+                changed = True
+        if changed:
+            updated_indices.append(i)
+
+    return cached_verses, updated_indices
+
+
+def cleanup_block_plan_parts(plans_dir: Path, block_index: int) -> None:
+    """Remove stale per-subrange plan artifacts before regenerating a range."""
+    if not plans_dir.exists():
+        return
+    pattern = f"plan_{block_index:03d}_part_*"
+    for path in plans_dir.glob(pattern):
+        if path.is_file():
+            path.unlink()
+
+
+def range_generation_fingerprint(
+    block: Dict[str, Any],
+    subranges: List[Dict[str, Any]],
+    block_video_style: str,
+) -> Dict[str, Any]:
+    """Compute a stable fingerprint for validating reused unscaled clips."""
+    verse = block.get("verse") if isinstance(block.get("verse"), dict) else {}
+    has_meaning = bool(block.get("has_meaning") or verse.get("has_meaning"))
+    meaning = str(block.get("meaning") or verse.get("meaning") or "") if has_meaning else ""
+    subrange_meanings = [str(s.get("meaning", "")) for s in subranges] if has_meaning else []
+    payload = {
+        "has_meaning": has_meaning,
+        "meaning": meaning,
+        "subrange_meanings": subrange_meanings,
+        "text": str(block.get("text", "")),
+        "bracket_directives": list(block.get("bracket_directives") or []),
+        "video_style": str(block_video_style),
+    }
+    digest = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+    return {
+        "duration": round(float(block.get("duration", 0.0)), 3),
+        "has_meaning": has_meaning,
+        "subrange_count": len(subranges),
+        "subrange_boundaries": [round(float(s.get("end", 0.0)), 3) for s in subranges],
+        "semantic_hash": digest,
+    }
+
+
 def parse_alignment(
     input_dir: Path,
     alignment_dir: Path,
@@ -3589,6 +3686,15 @@ def parse_alignment(
             and all(isinstance(v, dict) for v in verses)
         )
         if cache_ok:
+            if lyrics_verses:
+                verses, updated_indices = sync_cached_verses_with_lyrics(verses, lyrics_verses)
+                if updated_indices:
+                    payload = {"alignment_mode": mode, "verses": verses} if isinstance(cached, dict) else verses
+                    write_json(matched_cache_path, payload)
+                    log(
+                        f"[cache] updated {format_range_id_list(updated_indices)} "
+                        "subranges/meaning/meta (range timing preserved)"
+                    )
             ensure_line_level_lrc_from_matched_verses(verses, alignment_dir)
             log(f"[stage] use cached matched alignment: {matched_cache_path}")
             return verses, mode
@@ -4639,6 +4745,7 @@ def get_or_create_song_context(
     video_style: str,
     verses: List[Dict[str, Any]],
     plans_dir: Path,
+    refresh_on_prompt_change: bool = False,
 ) -> Dict[str, Any]:
     """Load cached song_context.json or build it when visual generation needs it."""
     plans_dir.mkdir(parents=True, exist_ok=True)
@@ -4649,15 +4756,29 @@ def get_or_create_song_context(
 
     generator_path = plans_dir / "song_context_generator.json"
     same_generator = generator_path.exists() and load_json(generator_path).get("signature") == llm_generator.metadata()["signature"]
+    prompt: Optional[str] = None
+    if "song_context_user.txt" in rules:
+        prompt = build_song_context_prompt(rules, video_style, verses)
+
     if clean_path.exists() and same_generator:
-        log(f"[stage] use cached song context: {clean_path}")
-        return load_json(clean_path)
+        prompt_changed = False
+        if prompt is not None and request_path.exists():
+            previous_prompt = request_path.read_text(encoding="utf-8")
+            prompt_changed = previous_prompt != prompt
+        if prompt_changed and refresh_on_prompt_change:
+            log("[stage] rebuild song context (prompt/meaning/style changed)")
+        else:
+            if prompt_changed:
+                log("[warn] song_context input changed; keeping cached song_context.json during --rework for consistency")
+            log(f"[stage] use cached song context: {clean_path}")
+            return load_json(clean_path)
 
     log("[stage] build missing song context")
     if raw_path.exists():
         raw_path.unlink()
 
-    prompt = build_song_context_prompt(rules, video_style, verses)
+    if prompt is None:
+        prompt = build_song_context_prompt(rules, video_style, verses)
     save_prompt_debug(request_path, prompt)
     result = llm_generator.generate(LlmRequest(
         system_prompt=rules["song_context_system.txt"], prompt=prompt, seed=0,
@@ -6638,6 +6759,16 @@ def run_pipeline(args: argparse.Namespace, run_id: str) -> None:
         log(f"[stage] preview subtitles: {preview_ass_path} (cached)")
         log(f"[stage] preview debug subtitles: {preview_debug_ass} (cached)")
 
+    tmp_debug_ass = out_dir / "subs" / ".preview_debug.tmp.ass"
+    build_preview_debug_ass(preview_blocks, tmp_debug_ass, width, height, config, audio_duration)
+    new_debug_content = tmp_debug_ass.read_text(encoding="utf-8")
+    old_debug_content = preview_debug_ass.read_text(encoding="utf-8") if preview_debug_ass.exists() else None
+    if old_debug_content != new_debug_content:
+        tmp_debug_ass.replace(preview_debug_ass)
+        log(f"[stage] preview debug subtitles updated: {preview_debug_ass}")
+    else:
+        tmp_debug_ass.unlink(missing_ok=True)
+
     preview_render_signature = preview_signature(
         processing, width, height, int(config["video_fps"]), audio_duration,
         # full_mix is rebuilt each run; fingerprint its original sources so an
@@ -6735,6 +6866,7 @@ def run_pipeline(args: argparse.Namespace, run_id: str) -> None:
             video_style,
             verses,
             plans_dir,
+            refresh_on_prompt_change=not bool(rework_indices),
         )
         write_json(debug_dir / "song_context_used.json", {
             "context": song_context,
@@ -6758,6 +6890,8 @@ def run_pipeline(args: argparse.Namespace, run_id: str) -> None:
 
         subranges = build_subranges_for_block(block, config)
         range_dir = write_range_debug_files(block, subranges, debug_dir)
+        block_video_style = effective_video_style(block_i, video_style, block_video_styles)
+        current_fingerprint = range_generation_fingerprint(block, subranges, block_video_style)
 
         if not should_generate:
             if not unscaled_clip.exists():
@@ -6772,6 +6906,12 @@ def run_pipeline(args: argparse.Namespace, run_id: str) -> None:
             reused_settings = load_json(generation_record)
             if any(reused_settings.get(k, {}).get("signature") != generation_settings[k]["signature"] for k in ("llm", "image", "video")):
                 log("  [warn] reused clip has different generator settings; include this range in --rework to apply the new template")
+            reused_fingerprint = reused_settings.get("range_fingerprint")
+            if isinstance(reused_fingerprint, dict) and reused_fingerprint != current_fingerprint:
+                log(
+                    f"  [warn] reused clip for {format_range_id(block_i)} has outdated meaning/subranges/style; "
+                    f"include --rework {block_i} to regenerate it"
+                )
             generation_info[block_i] = {
                 "run_id": run_id,
                 "segment_subdir": None,
@@ -6791,6 +6931,12 @@ def run_pipeline(args: argparse.Namespace, run_id: str) -> None:
             if path.exists():
                 shutil.rmtree(path)
             path.mkdir(parents=True, exist_ok=True)
+        cleanup_block_plan_parts(plans_dir, block_i)
+        if range_dir.exists():
+            for existing_part in range_dir.glob("part_*"):
+                m_part = re.fullmatch(r"part_(\d+)", existing_part.name)
+                if m_part and int(m_part.group(1)) >= len(subranges):
+                    shutil.rmtree(existing_part)
 
         if not block_has_lyric_text(block):
             local_context = build_instrumental_local_context(
@@ -6805,7 +6951,6 @@ def run_pipeline(args: argparse.Namespace, run_id: str) -> None:
                 int(config["local_context_radius"]),
             )
 
-        block_video_style = effective_video_style(block_i, video_style, block_video_styles)
         base_continuity = load_continuity_from_plans(plans_dir, block_i)
         part_continuity = list(base_continuity)
         subclip_paths: List[Path] = []
@@ -6943,7 +7088,9 @@ def run_pipeline(args: argparse.Namespace, run_id: str) -> None:
 
         log("  [stage] assemble unscaled semantic clip from generated subclips")
         concat_or_copy_subclips(subclip_paths, unscaled_clip, ffmpeg_cmd)
-        write_json(unscaled_clip.with_suffix(".generation.json"), generation_settings)
+        block_generation_record = dict(generation_settings)
+        block_generation_record["range_fingerprint"] = current_fingerprint
+        write_json(unscaled_clip.with_suffix(".generation.json"), block_generation_record)
         scene_summary = " / ".join(x.get("scene_summary", "") for x in subrange_infos if x.get("scene_summary"))
         if not scene_summary:
             scene_summary = f"{format_range_id(block_i)}, rendered as {len(subrange_infos)} internal subrange(s)"
