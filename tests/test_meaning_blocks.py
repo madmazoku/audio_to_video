@@ -3,13 +3,17 @@ import unittest
 
 from aligned_song_video_runner import (
     block_has_lyric_text,
+    build_song_context_prompt,
+    build_subrange_instruction,
     build_subranges_for_block,
     clean_lyrics_for_alignment_text,
     coalesce_short_nonlyrical_blocks,
     format_range_meaning,
+    format_verse_context,
     is_alignment_meta_token,
     parse_lyrics_txt,
     validate_meaning_block_subranges,
+    write_range_debug_files,
 )
 
 
@@ -255,6 +259,101 @@ class ManualSubrangeValidationTests(unittest.TestCase):
         block = _make_timed_meaning_block(0.0, 1.0, [], [], ["Too short instrumental"], block_index=0)
         with self.assertRaisesRegex(RuntimeError, "Automatic folding into an adjacent range is disabled"):
             coalesce_short_nonlyrical_blocks([block], self.config)
+
+
+class LlmMeaningSubstitutionTests(unittest.TestCase):
+    def test_song_context_and_local_context_substitute_meaning(self):
+        meaning_verse = {
+            "index": 1,
+            "text": "Оригинальная строка",
+            "has_meaning": True,
+            "subrange_meanings": ["A hero steps onto a snowy bridge."],
+            "meaning": "A hero steps onto a snowy bridge.",
+            "bracket_directives": ["Verse 1"],
+        }
+        plain_verse = {
+            "index": 2,
+            "text": "English chorus line",
+            "has_meaning": False,
+            "subrange_meanings": [],
+            "meaning": "",
+            "bracket_directives": ["Chorus"],
+        }
+        rules = {"song_context_user.txt": "STYLE={{VIDEO_STYLE}}\nBODY={{ALL_LYRICS}}"}
+        prompt = build_song_context_prompt(rules, "anime", [meaning_verse, plain_verse])
+        self.assertIn("A hero steps onto a snowy bridge.", prompt)
+        self.assertNotIn("Оригинальная строка", prompt)
+        self.assertIn("English chorus line", prompt)
+
+        ctx_meaning = format_verse_context(meaning_verse, "CURRENT VERSE")
+        self.assertIn("Meaning:\nA hero steps onto a snowy bridge.", ctx_meaning)
+        self.assertNotIn("Оригинальная строка", ctx_meaning)
+        self.assertNotIn("Lyrics:", ctx_meaning)
+
+        ctx_plain = format_verse_context(plain_verse, "previous/next context")
+        self.assertIn("Lyrics:\nEnglish chorus line", ctx_plain)
+
+    def test_subrange_instruction_uses_meaning_for_single_and_multi_subrange(self):
+        lines = [
+            {"index": 1, "text": "Оригинал 1", "start": 0.0, "end": 4.0, "words": [{"text": "Оригинал 1", "start": 0.0, "end": 4.0}]},
+            {"index": 2, "text": "Оригинал 2", "start": 4.0, "end": 8.0, "words": [{"text": "Оригинал 2", "start": 4.0, "end": 8.0}]},
+        ]
+        config = {
+            "min_workflow_seconds": 2.0,
+            "recommended_workflow_seconds": 6.0,
+            "max_workflow_seconds": 10.0,
+            "manual_boundary_snap_max_seconds": 2.0,
+        }
+        single_block = _make_timed_meaning_block(0.0, 8.0, lines, [], ["Whole scene in English."])
+        single_subs = build_subranges_for_block(single_block, config)
+        single_prompt = build_subrange_instruction(single_block, single_subs[0], 0, 1)
+        self.assertIn("FULL SEMANTIC RANGE MEANING:\nWhole scene in English.", single_prompt)
+        self.assertNotIn("Оригинал 1", single_prompt)
+        self.assertNotIn("CURRENT SUBRANGE MEANING", single_prompt)
+
+        multi_block = _make_timed_meaning_block(
+            0.0,
+            8.0,
+            lines,
+            [{"kind": "after_line", "after_line": 1}],
+            ["First beat in English.", "Second beat in English."],
+        )
+        multi_subs = build_subranges_for_block(multi_block, config)
+        multi_prompt = build_subrange_instruction(multi_block, multi_subs[1], 1, 2)
+        self.assertIn("FULL SEMANTIC RANGE MEANING:", multi_prompt)
+        self.assertIn("CURRENT SUBRANGE MEANING", multi_prompt)
+        self.assertIn("Second beat in English.", multi_prompt)
+        self.assertNotIn("Оригинал 1", multi_prompt)
+        self.assertNotIn("Оригинал 2", multi_prompt)
+
+    def test_write_range_debug_files_writes_meaning_artifacts(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        lines = [
+            {"index": 1, "text": "Orig 1", "start": 0.0, "end": 4.0, "words": [{"text": "Orig 1", "start": 0.0, "end": 4.0}]},
+        ]
+        block = _make_timed_meaning_block(0.0, 4.0, lines, [], ["Debug meaning text."], block_index=3)
+        subranges = [{
+            "block_index": 3,
+            "kind": "verse",
+            "start": 0.0,
+            "end": 4.0,
+            "duration": 4.0,
+            "text": "Orig 1",
+            "text_mode": "whole_range",
+            "has_meaning": True,
+            "meaning": "Debug meaning text.",
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            debug_dir = Path(tmp)
+            rdir = write_range_debug_files(block, subranges, debug_dir)
+            self.assertEqual((rdir / "range_meaning.txt").read_text(encoding="utf-8"), "Debug meaning text.")
+            self.assertEqual((rdir / "part_000" / "subrange_meaning.txt").read_text(encoding="utf-8"), "Debug meaning text.")
+            rc = json.loads((rdir / "range_context.json").read_text(encoding="utf-8"))
+            self.assertTrue(rc["has_meaning"])
+            self.assertEqual(rc["meaning"], "Debug meaning text.")
 
 
 if __name__ == "__main__":

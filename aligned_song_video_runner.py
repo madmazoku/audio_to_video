@@ -4598,8 +4598,31 @@ def run_visual_planner(
     return parsed
 
 
+def semantic_source_for_block(block: Dict[str, Any]) -> Tuple[str, bool]:
+    """Return the LLM-facing text for a range/verse and whether it came from meaning {...}."""
+    verse = block.get("verse") if isinstance(block.get("verse"), dict) else {}
+    has_meaning = bool(block.get("has_meaning") or verse.get("has_meaning"))
+    if has_meaning:
+        meaning = str(block.get("meaning") or verse.get("meaning") or "").strip()
+        if not meaning:
+            subrange_meanings = block.get("subrange_meanings") or verse.get("subrange_meanings") or []
+            meaning = format_range_meaning(list(subrange_meanings))
+        if meaning:
+            return meaning, True
+    return str(block.get("text", "")), False
+
+
 def build_song_context_prompt(rules: Dict[str, str], video_style: str, verses: List[Dict[str, Any]]) -> str:
-    lyrics_text = "\n***\n".join(str(v.get("text", "")) for v in verses)
+    sections: List[str] = []
+    for v in verses:
+        content, is_meaning = semantic_source_for_block(v)
+        if not content.strip():
+            continue
+        if is_meaning:
+            sections.append(f"[Range meaning]\n{content}")
+        else:
+            sections.append(content)
+    lyrics_text = "\n***\n".join(sections)
     return render_template(
         rules["song_context_user.txt"],
         {
@@ -4665,7 +4688,9 @@ def format_verse_context(verse: Dict[str, Any], label: str) -> str:
     directive_text = ""
     if directives:
         directive_text = "\nBracket directives:\n" + "\n".join(f"- {x}" for x in directives)
-    return f"{label} {int(verse['index']):03d}:{directive_text}\nLyrics:\n{verse.get('text', '')}"
+    content, is_meaning = semantic_source_for_block(verse)
+    heading = "Meaning" if is_meaning else "Lyrics"
+    return f"{label} {int(verse['index']):03d}:{directive_text}\n{heading}:\n{content}"
 
 
 def build_local_context(verses: List[Dict[str, Any]], verse_index: int, radius: int) -> str:
@@ -5317,26 +5342,50 @@ def build_subrange_instruction(block: Dict[str, Any], subrange: Dict[str, Any], 
     kind = str(block.get("kind", "verse"))
     directives = block.get("bracket_directives") or []
     directive_text = "\n".join(f"- {x}" for x in directives) if directives else "- none"
-    full_text = str(block.get("text", "")).strip() or "(no sung lyrics in this semantic range)"
-    sub_text = str(subrange.get("text", "")).strip()
+    range_content, range_is_meaning = semantic_source_for_block(block)
 
-    if subrange.get("text_mode") == "whole_range":
-        subrange_section = (
-            "This subrange covers the entire semantic range. "
-            "Use FULL SEMANTIC RANGE LYRICS / RANGE TEXT as the current factual source."
-        )
-    elif sub_text:
-        subrange_section = (
-            "CURRENT SUBRANGE TEXT \u2014 HIGHEST FACTUAL PRIORITY:\n"
-            + sub_text
-            + "\n\nDepict this current subrange as the main action. "
-              "Use the full semantic range only for continuity and meaning."
-        )
+    if range_is_meaning:
+        full_heading = "FULL SEMANTIC RANGE MEANING:"
+        full_text = range_content
+        sub_meaning = str(subrange.get("meaning", "")).strip()
+        if subrange.get("text_mode") == "whole_range":
+            subrange_section = (
+                "This subrange covers the entire semantic range. "
+                "Use FULL SEMANTIC RANGE MEANING as the current factual source."
+            )
+        elif sub_meaning:
+            subrange_section = (
+                "CURRENT SUBRANGE MEANING \u2014 HIGHEST FACTUAL PRIORITY:\n"
+                + sub_meaning
+                + "\n\nDepict this current subrange as the main action. "
+                  "Use FULL SEMANTIC RANGE MEANING only for continuity and context."
+            )
+        else:
+            subrange_section = (
+                "CURRENT SUBRANGE \u2014 HIGHEST FACTUAL PRIORITY:\n"
+                "Continue the visual motion of this semantic range."
+            )
     else:
-        subrange_section = (
-            "CURRENT SUBRANGE \u2014 HIGHEST FACTUAL PRIORITY:\n"
-            "No lyrics are sung in this subrange. Continue the visual motion of this semantic range."
-        )
+        full_heading = "FULL SEMANTIC RANGE LYRICS / RANGE TEXT:"
+        full_text = str(block.get("text", "")).strip() or "(no sung lyrics in this semantic range)"
+        sub_text = str(subrange.get("text", "")).strip()
+        if subrange.get("text_mode") == "whole_range":
+            subrange_section = (
+                "This subrange covers the entire semantic range. "
+                "Use FULL SEMANTIC RANGE LYRICS / RANGE TEXT as the current factual source."
+            )
+        elif sub_text:
+            subrange_section = (
+                "CURRENT SUBRANGE TEXT \u2014 HIGHEST FACTUAL PRIORITY:\n"
+                + sub_text
+                + "\n\nDepict this current subrange as the main action. "
+                  "Use the full semantic range only for continuity and meaning."
+            )
+        else:
+            subrange_section = (
+                "CURRENT SUBRANGE \u2014 HIGHEST FACTUAL PRIORITY:\n"
+                "No lyrics are sung in this subrange. Continue the visual motion of this semantic range."
+            )
 
     return (
         f"SEMANTIC RANGE:\n"
@@ -5345,11 +5394,11 @@ def build_subrange_instruction(block: Dict[str, Any], subrange: Dict[str, Any], 
         f"Subrange index: {int(sub_index)} (count {int(sub_count)})\n"
         f"Time: {float(subrange['start']):.3f}s..{float(subrange['end']):.3f}s\n\n"
         f"BRACKET DIRECTIVES, metadata for the whole semantic range:\n{directive_text}\n\n"
-        f"FULL SEMANTIC RANGE LYRICS / RANGE TEXT:\n{full_text}\n\n"
+        f"{full_heading}\n{full_text}\n\n"
         f"{subrange_section}\n\n"
         "Priority rules:\n"
         "- Always follow VISUAL STYLE for medium, look, palette, character design, camera and rendering.\n"
-        "- For factual action, follow CURRENT SUBRANGE when it provides text.\n"
+        "- For factual action, follow CURRENT SUBRANGE when it provides text or meaning.\n"
         "- If this is not the first subrange of the semantic range, treat it as a continuation shot unless the current subrange explicitly changes subject or location.\n"
         "- Bracket directives are metadata, not sung lyrics and never visible text.\n"
         "- Do not render captions, signs, section labels, lyric cards, or written words."
@@ -6186,6 +6235,8 @@ def write_timeline_manifest(
             "end": float(block["end"]),
             "duration": float(block["duration"]),
             "text": block.get("text", ""),
+            "has_meaning": bool(block.get("has_meaning")),
+            "meaning": str(block.get("meaning", "")),
             "bracket_directives": block.get("bracket_directives", []),
             "clip": str(clip.relative_to(output_root)) if clip.is_relative_to(output_root) else str(clip),
             "plan": str((output_root / "work" / "plans" / f"plan_{block_index:03d}.json").relative_to(output_root)),
@@ -6242,6 +6293,8 @@ def write_preview_manifest(
             "end": float(block["end"]),
             "duration": float(block["duration"]),
             "text": block.get("text", ""),
+            "has_meaning": bool(block.get("has_meaning")),
+            "meaning": str(block.get("meaning", "")),
             "bracket_directives": block.get("bracket_directives", []),
             "clip": None,
             "plan": None,
@@ -6305,7 +6358,11 @@ def write_range_debug_files(block: Dict[str, Any], subranges: List[Dict[str, Any
     rdir.mkdir(parents=True, exist_ok=True)
 
     directives = block.get("bracket_directives") or []
+    has_meaning = bool(block.get("has_meaning"))
+    range_meaning = str(block.get("meaning", "")) if has_meaning else ""
     (rdir / "range_text.txt").write_text(str(block.get("text", "")), encoding="utf-8")
+    if has_meaning:
+        (rdir / "range_meaning.txt").write_text(range_meaning, encoding="utf-8")
     (rdir / "range_directives.txt").write_text(
         "\n".join(str(x) for x in directives), encoding="utf-8"
     )
@@ -6320,6 +6377,8 @@ def write_range_debug_files(block: Dict[str, Any], subranges: List[Dict[str, Any
         "end": float(block.get("end", 0.0)),
         "duration": float(block.get("duration", 0.0)),
         "text": str(block.get("text", "")),
+        "has_meaning": has_meaning,
+        "meaning": range_meaning,
         "bracket_directives": directives,
         "subranges": subranges,
     }
@@ -6330,6 +6389,8 @@ def write_range_debug_files(block: Dict[str, Any], subranges: List[Dict[str, Any
         pdir = range_part_debug_dir(debug_dir, block_i, sub_i)
         pdir.mkdir(parents=True, exist_ok=True)
         (pdir / "subrange_text.txt").write_text(str(subrange.get("text", "")), encoding="utf-8")
+        if subrange.get("has_meaning"):
+            (pdir / "subrange_meaning.txt").write_text(str(subrange.get("meaning", "")), encoding="utf-8")
         write_json(pdir / "subrange_context.json", {
             "subrange_index": sub_i,
             "subrange_count": sub_count,
@@ -6777,6 +6838,8 @@ def run_pipeline(args: argparse.Namespace, run_id: str) -> None:
                 "song_context": song_context,
                 "local_context": local_context,
                 "current_block": current_instruction,
+                "has_meaning": bool(subrange.get("has_meaning")),
+                "meaning": str(subrange.get("meaning", "")),
                 "continuity": part_continuity[-5:],
             })
 
@@ -6865,6 +6928,8 @@ def run_pipeline(args: argparse.Namespace, run_id: str) -> None:
                 "duration": sub_duration,
                 "text": str(subrange.get("text", "")),
                 "text_mode": str(subrange.get("text_mode", "")),
+                "has_meaning": bool(subrange.get("has_meaning")),
+                "meaning": str(subrange.get("meaning", "")),
                 "scene_summary": scene_summary,
                 "generation_subdir": sub_dir,
                 "start_image": str(start_image_local.relative_to(output_root)) if start_image_local.is_relative_to(output_root) else str(start_image_local),

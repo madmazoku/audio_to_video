@@ -3,7 +3,7 @@ Create a compact visual bible for a music video.
 VISUAL STYLE:
 {{VIDEO_STYLE}}
 
-FULL SONG LYRICS:
+FULL SONG LYRICS / RANGE MEANINGS:
 {{ALL_LYRICS}}
 
 Return ONLY valid JSON with exactly these keys:
